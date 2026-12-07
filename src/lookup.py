@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import apiprobe, autolock, identity  # noqa: E402
+import apiprobe, autolock, googleacct, identity  # noqa: E402
 from i18n import tr  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -610,7 +610,7 @@ def host_url(domain):
 def do_email(email, args, outdir):
     import httpx
     hc, mods = email_modules(args)
-    say(f"{C['b']}Step 1/1: holehe{C['0']} ({len(mods)} sites, password-recovery probes disabled, {args.workers} parallel, {args.timeout}s timeout)")
+    say(f"{C['b']}Step 1/{2 if getattr(args, 'ghunt', False) else 1}: holehe{C['0']} ({len(mods)} sites, password-recovery probes disabled, {args.workers} parallel, {args.timeout}s timeout)")
     results = []
 
     async def one(client, mod, sem, delay):
@@ -669,8 +669,33 @@ def do_email(email, args, outdir):
         say(f"  No registered accounts found among the sites that answered ({len(first) - len(flagged)} sites).")
     say(f"  {C['d']}Note: holehe asks each site's sign-up/reset endpoint, so there is no profile page to re-read; "
         f"'Confirmed' means two consistent answers (max score 80).{C['0']}")
-    return [r for r in results if r.label != "Flagged"] + [r for r in results if r.label == "Flagged"], \
-        {"sites_queried": len(first), "positives_first_pass": len(pos)}
+    meta = {"sites_queried": len(first), "positives_first_pass": len(pos)}
+    if getattr(args, "ghunt", False):
+        meta["google_account"] = google_step(email, args)
+    return [r for r in results if r.label != "Flagged"] + [r for r in results if r.label == "Flagged"], meta
+
+
+def google_step(email, args):
+    """Optional step 2 for Gmail addresses (GHunt). Returns the dict stored under meta['google_account']."""
+    say(f"\n{C['b']}Step 2/2: Google account{C['0']} (GHunt, optional)")
+    if not googleacct.is_gmail(email):
+        say("  skipped: GHunt step is only for Gmail addresses (gmail.com, googlemail.com).")
+        return {"status": "skipped", "message": "not a Gmail address"}
+    say(f"  {C['d']}Asks Google's private APIs about this address with YOUR session file; never bypasses blocks. "
+        f"The file is only read; a private copy is shredded after the run.{C['0']}")
+    try:
+        data = googleacct.run(email, args.ghunt_creds, ROOT, args.ghunt_python)
+    except googleacct.GoogleError as e:
+        say(f"  {C['y']}{clean(e, 300)}{C['0']}")
+        return {"status": "error", "message": clean(e, 300)}
+    if not data.get("found"):
+        say("  No public Google account data returned.")
+        return {"status": "not_found", "message": "no public Google account data returned"}
+    for ln in googleacct.lines(data):
+        say("  " + clean(ln, 200))
+    say(f"  {C['d']}GHunt 2.3.x cannot return the account name (Google removed it from that API). "
+        f"The profile-photo value is GHunt's perceptual average-hash.{C['0']}")
+    return {"status": "ok", "data": data}
 
 
 # ------------------------------------------------------------------- phone
@@ -924,6 +949,28 @@ def make_json(kind, query, results, meta, leads, started, groups=None, diff=None
 CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'"
 
 
+def google_html(ga, T, E):
+    """The 'Google account' section (only when the GHunt step ran)."""
+    if not ga:
+        return ""
+    head = f"<h2>{E(T['google_h'])}</h2>"
+    if ga.get("status") != "ok":
+        return head + f"<p dir=auto>{E(str(ga.get('status')))}: {E(str(ga.get('message', '')))}</p>"
+    d = ga["data"]
+    rows = "".join(f"<tr><td>{E(k)}</td><td dir=auto>{E(v)}</td></tr>" for k, v in (
+        (T["g_gaia"], d.get("gaia_id") or "-"), (T["g_edit"], d.get("last_profile_edit") or "-"),
+        (T["g_photo"], ("custom, average-hash " + (d.get("profile_photo") or {}).get("average_hash", "-")) if (d.get("profile_photo") or {}).get("custom") else "default"),
+        (T["g_types"], ", ".join(d.get("user_types") or []) or "-"),
+        (T["g_services"], ", ".join(d.get("activated_services") or []) or "-"),
+        (T["g_ws"], f"{d.get('workspace_customer_id') or '-'} / enterprise: {d.get('enterprise_user')}"),
+        (T["g_games"], (f"{d['play_games']['name']} ({d['play_games']['id']})" if d.get("play_games") else "-")),
+        (T["g_maps"], f"{d.get('maps_reviews_total', 0)} reviews, {d.get('maps_photos_total', 0)} photos"),
+        (T["g_cal"], "yes" if d.get("public_calendar") else "no")))
+    revs = "".join(f"<li dir=auto>{E(r['place'])} ({E(str(r['rating']))}/5, {E(r['date'])}): {E(r['comment'])}</li>" for r in d.get("maps_reviews", []))
+    return (head + f"<p><small>{E(T['google_note'])}</small></p><table>{rows}</table>"
+            + (f"<h3>{E(T['g_reviews'])}</h3><ul>{revs}</ul>" if revs else ""))
+
+
 def make_html(kind, query, results, meta, leads, started, groups=None, diff=None, lang="en"):
     E = html.escape
     T = tr(lang)
@@ -952,7 +999,8 @@ def make_html(kind, query, results, meta, leads, started, groups=None, diff=None
     g = {l: [r for r in results if r.label == l] for l in ("Confirmed", "Possible", "Flagged")}
     for l in g:
         g[l].sort(key=lambda r: -r.score)
-    metahtml = "".join(f"<li><b>{E(str(k))}:</b> {E(str(v))}</li>" for k, v in meta.items() if k != "phoneinfoga_raw")
+    metahtml = "".join(f"<li><b>{E(str(k))}:</b> {E(str(v))}</li>" for k, v in meta.items() if k not in ("phoneinfoga_raw", "google_account"))
+    goog = google_html(meta.get("google_account"), T, E)
     raw = (f"<h2>{E(T['raw_h'])}</h2><pre dir=ltr>{E(meta.get('phoneinfoga_raw', ''))}</pre>" if meta.get("phoneinfoga_raw") else "")
     lh = ""
     if leads:
@@ -991,6 +1039,7 @@ h2.c{{color:#0a7d2c}}h2.p{{color:#a86a00}}h2.f{{color:#b3261e}}.none{{color:#777
 <ul dir=ltr>{metahtml}</ul>
 <h2 class=c>{E(T['confirmed'])} ({len(g['Confirmed'])})</h2>{rows(g['Confirmed'])}
 {gh}
+{goog}
 <h2 class=p>{E(T['possible'])} ({len(g['Possible'])})</h2>{rows(g['Possible'])}
 {dh}
 {lh}
@@ -1042,7 +1091,7 @@ def process(raw, args, depth=0):
     cached = None
     if use_store:
         ensure_dir(HISTORY)
-        opts = f"{args.top_sites}|{args.all_sites}|{args.sites}|{args.proxy is not None}"
+        opts = f"{args.top_sites}|{args.all_sites}|{args.sites}|{args.proxy is not None}|ghunt={bool(getattr(args, 'ghunt', False))}"
         key = cache_key(kind, norm, opts)
         if not args.no_cache and not args.refresh:
             cached = cache_get(key)
@@ -1229,6 +1278,9 @@ def build_parser():
     ap.add_argument("--list-marks", action="store_true", help="show which sites you marked wrong")
     ap.add_argument("--ui", action="store_true", help="start the local web UI on 127.0.0.1 only")
     ap.add_argument("--port", type=int, default=8765, help="port for --ui (default 8765)")
+    ap.add_argument("--ghunt", action="store_true", help="optional, off by default: for Gmail addresses add a Google account step with GHunt (needs --ghunt-creds and ./install-ghunt.sh; see README)")
+    ap.add_argument("--ghunt-creds", metavar="FILE", help="GHunt session file you created yourself (secondary Google account). Read only, never stored or logged. Or set OSINT_GHUNT_CREDS")
+    ap.add_argument("--ghunt-python", metavar="PATH", help=argparse.SUPPRESS)
     ap.add_argument("--no-follow", action="store_true", help="do not offer to search leads interactively")
     ap.add_argument("--no-open", action="store_true", help="do not try to open the report")
     return ap
@@ -1243,6 +1295,16 @@ def main(argv=None):
         sys.exit(str(e))
     if not (1 <= args.timeout <= 120 and 0 <= args.delay <= 60 and 1 <= args.workers <= 50 and 1 <= args.connections <= 100 and 1 <= args.top_sites <= 20000):
         sys.exit("Option out of range.")
+    if args.ghunt:
+        cpath = args.ghunt_creds or os.environ.get("OSINT_GHUNT_CREDS")
+        if not cpath:
+            sys.exit("--ghunt needs the session file you created: --ghunt-creds FILE (or OSINT_GHUNT_CREDS). See README, 'Google account step'.")
+        try:
+            googleacct.ghunt_python(ROOT, args.ghunt_python)
+            googleacct.load_creds(cpath, ROOT)   # fail fast on bad permissions, nothing is stored
+        except googleacct.GoogleError as e:
+            sys.exit(f"--ghunt: {e}")
+        args.ghunt_creds = cpath
     autolock.install(secure_delete, wipe=_PASS.clear)
     swept = autolock.sweep_stale(secure_delete)
     if swept:
