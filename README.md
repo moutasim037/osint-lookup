@@ -117,6 +117,39 @@ passphrase is wiped from memory. SIGKILL or power loss cannot be caught: the nex
 **CI.** `.github/workflows/ci.yml` runs the offline tests (Python 3.12) and `pip-audit` on every pull request. The audit has no ignore list: any known vulnerability in the pinned packages fails the job.
 The dependency set targets Python 3.12 (pillow 13 needs 3.11 or newer). `overrides.txt` lets soupsieve 3.x replace the `<3.0` cap that maigret 0.6.7 declares, because every soupsieve 2.x has known CVEs.
 
+## Google account step (optional, Gmail addresses, GHunt)
+
+Off by default. `./lookup.sh you@gmail.com --ghunt --ghunt-creds FILE` adds a second step after holehe and a "Google account" section to the
+report: Gaia ID, last profile edit, whether the profile photo is custom (plus GHunt's average-hash of it), user types, activated Google services,
+Workspace customer ID, Play Games profile, number of public Maps reviews and photos (up to 10 reviews listed), and whether a public calendar exists.
+It only runs for gmail.com and googlemail.com addresses, one address at a time, at least 5 seconds apart and at most 5 per run.
+
+**Limits, honestly.**
+- GHunt is an unofficial third-party tool that calls Google's private APIs. It breaks whenever Google changes them. When it fails, the report says so and counts nothing.
+- **It cannot return the account name.** GHunt 2.3.x says in its own code that Google removed names from the API it uses.
+- It needs a logged-in Google session. The session file contains an Android **master token**: treat it like the account password.
+  **Use a secondary account you can lose.** Google may lock an account that makes automated lookups. Do not use this tool to look up other people; test it with your own address.
+- Nothing is bypassed: no captcha solving, no proxy rotation. A Google block or challenge is reported and skipped.
+- GHunt decodes the Google profile photo with Pillow to compute its hash. That is the one place where an image from outside is decoded; it happens inside the separate GHunt environment, with Pillow 13 (all known CVEs fixed), and only for images served by Google.
+- GHunt's own pins (httpx<0.28, pillow<11, ...) conflict with the main requirements, so it is installed in its own `.venv-ghunt`. `overrides-ghunt.txt` lifts only the pillow cap. `pip check` in that environment prints one warning about it. `pip-audit` is run on both requirement files in CI.
+
+**Set up (once).**
+1. `./install-ghunt.sh` (Python 3.11+, installs hash-pinned packages into `.venv-ghunt`).
+2. Install the GHunt Companion browser extension (https://github.com/mxrch/ghunt_companion), sign in to the **secondary** Google account in that browser, and use the extension's "base64 / clipboard" method (GHunt's option 2).
+3. Run `.venv-ghunt/bin/ghunt login`, choose `[2] (Companion) Paste base64-encoded authentication`, paste. GHunt writes `~/.malfrats/ghunt/creds.m`.
+4. Move it somewhere outside this folder and lock it down:
+   `mkdir -p ~/.config/osint-lookup && chmod 700 ~/.config/osint-lookup && mv ~/.malfrats/ghunt/creds.m ~/.config/osint-lookup/ghunt-creds.m && chmod 600 ~/.config/osint-lookup/ghunt-creds.m`
+   You can set `OSINT_GHUNT_CREDS=~/.config/osint-lookup/ghunt-creds.m` instead of passing `--ghunt-creds` each time. When the session expires, repeat steps 2 to 4.
+
+**What the tool does with the file.** It refuses to start unless the file is a regular file (not a symlink) that you own, mode 0600, outside this folder, in a folder that
+group and others cannot write to. It only reads it. GHunt runs in a child process with an empty environment, no stdin, CPU/memory/file limits and a
+2-minute timeout, with a private copy of the file in a 0700 temporary folder (RAM-backed `/dev/shm` when available) that is overwritten and removed
+after every run, even on error or timeout. GHunt's token refreshes are written to that copy only, so your file is never modified. Every error text is
+scrubbed of the file's values and of anything that looks like a Google token. Only a fixed list of result fields is kept. The credentials are never
+written to history, cache, reports, logs or the repository (`.gitignore` also blocks `creds.m` and `.malfrats/`). The Google results themselves are stored like all
+other results: in the passphrase-encrypted history and cache (never with `--no-history`). `--export` writes a plaintext report, as for any result.
+The web UI never runs this step.
+
 ## Limits, honestly
 
 - Blocks depend on your IP. VPNs and datacenter IPs get many more blocks (the health check from such an IP will wrongly disable sites). Run from your home connection.
