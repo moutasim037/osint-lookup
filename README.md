@@ -88,6 +88,35 @@ PhoneInfoga's local scanner adds formatting data and the tool lists generated se
 **Leads.** Emails, usernames, names and links found in verified profile data are listed as unverified pointers. In a terminal you can
 type a lead's number at the end of a run to search it right away (`--no-follow` turns that off).
 
+## Round 3 features
+
+**Same person?** Confirmed profiles that share an avatar (same image bytes, hashed only, never decoded), a bio, a link to each other or to the
+same outside page are grouped as "Likely the same person" with the shared evidence shown. A shared display name alone is marked weak.
+Text that the made-up-username control page also shows, and values seen on more than 5 sites, are ignored as site templates.
+Avatars are fetched only from public hosts (no localhost, private or link-local addresses, ports 80/443 only, redirects re-checked, 1.5 MB cap).
+
+**JS-rendered sites.** A site stuck at "Possible" because its page is an empty shell is checked against the public JSON/API endpoint in Maigret's
+own site data (`urlProbe`): real username yes and made-up username no = Confirmed; real no = rejected. A block, login wall or odd answer leaves it Possible. No custom headers are sent, nothing is bypassed.
+
+**Wrong results.** Every report row has a `--mark-wrong 'username:Site'` command. `./lookup.sh --mark-wrong GitHub` (or `email:module`) counts one
+mistake for that site (only the site name is stored, in `state/marks.json`). After 2 marks the next `--health-check` disables that site or module.
+`--unmark SITE` takes one back, `--list-marks` shows them.
+
+**Local web UI.** `./lookup.sh --ui` (port 8765, `--port N`) serves on 127.0.0.1 only. Open the URL printed in the terminal (it has a one-time token).
+Unlock with your history passphrase, search with live results, open saved runs, mark wrong results. Reports show in a sandboxed frame without scripts.
+Only one search runs at a time (rate limits stay on).
+
+**Compare runs.** `./lookup.sh alice --compare <archive name>` runs a fresh search and shows accounts new, gone or changed since that saved run.
+`./lookup.sh --compare <archive name>` alone compares it with the newest later run of the same input.
+
+**Arabic report.** `--lang ar` writes the HTML report right-to-left with Arabic labels. Site names, URLs and the technical "why" text stay in English.
+
+**Auto-lock.** Temporary working and viewing folders are shredded on normal exit, on a crash, and on Ctrl+C, SIGTERM or SIGHUP; Maigret is stopped first and the
+passphrase is wiped from memory. SIGKILL or power loss cannot be caught: the next start removes leftover temp folders of dead runs.
+
+**CI.** `.github/workflows/ci.yml` runs the offline tests (Python 3.10 and 3.12) and `pip-audit` on every pull request. `.pip-audit-baseline` lists reviewed findings with no available fix
+(see the file); a new finding fails the job.
+
 ## Limits, honestly
 
 - Blocks depend on your IP. VPNs and datacenter IPs get many more blocks (the health check from such an IP will wrongly disable sites). Run from your home connection.
