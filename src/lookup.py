@@ -14,6 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apiprobe, autolock, identity  # noqa: E402
+from i18n import tr  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "history"
 STATE = ROOT / "state"
@@ -109,11 +113,15 @@ C = {"g": "\033[32m", "y": "\033[33m", "r": "\033[31m", "d": "\033[2m", "b": "\0
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
     C = {k: "" for k in C}
 plock = threading.Lock()
+SAY_SINK = None      # the local web UI sets these to show live progress
+RESULT_SINK = None
 
 
 def say(msg=""):
     with plock:
         print(msg, flush=True)
+        if SAY_SINK:
+            SAY_SINK(msg)
 
 
 class Result:
@@ -137,6 +145,8 @@ def score_of(checks):
 
 
 def show(r):
+    if RESULT_SINK:
+        RESULT_SINK(r)
     col = {"Confirmed": C["g"], "Possible": C["y"], "Flagged": C["r"]}[r.label]
     say(f"  {col}[{r.label:9} {r.score:>3}]{C['0']} {clean(r.site, 40):<28} {clean(r.url or '')}  {C['d']}{clean(r.reason)}{C['0']}")
 
@@ -158,9 +168,17 @@ def get_passphrase(confirm=False):
                 sys.exit("Passphrases differ.")
     else:
         sys.exit("No terminal for the passphrase. Use --no-history, or set OSINT_PASSPHRASE_FILE=/path/to/file (chmod 600).")
+    try:
+        set_passphrase(p)
+    except ValueError as e:
+        sys.exit(str(e))
+    return p
+
+
+def set_passphrase(p):
+    """Check p against the history folder (or create the check file on first use) and keep it in memory."""
     if len(p) < 8:
-        sys.exit("Passphrase must be at least 8 characters.")
-    _PASS["p"] = p
+        raise ValueError("Passphrase must be at least 8 characters.")
     chk = HISTORY / "passcheck.key"
     ensure_dir(HISTORY)
     if chk.exists():
@@ -168,11 +186,11 @@ def get_passphrase(confirm=False):
             if decrypt(chk.read_bytes(), p) != b"osint-lookup-passphrase-check":
                 raise RuntimeError("mismatch")
         except Exception:
-            _PASS.pop("p")
-            sys.exit("Wrong passphrase for this history folder. Nothing was read or written.")
+            raise ValueError("Wrong passphrase for this history folder. Nothing was read or written.")
     else:
         chk.write_bytes(encrypt(b"osint-lookup-passphrase-check", p))
         os.chmod(chk, 0o600)
+    _PASS["p"] = p
     return p
 
 
@@ -278,15 +296,35 @@ class Fetcher:
         kw = {"proxy": proxy} if proxy else {}
         self.client = httpx.Client(timeout=timeout, follow_redirects=True, trust_env=False,
                                    headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8"}, **kw)
-        self.delay, self.last, self.lock = delay, {}, threading.Lock()
+        self.delay, self.last, self.lock, self.proxy = delay, {}, threading.Lock(), proxy
+        self.nofollow = httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
+                                     headers={"User-Agent": UA}, **kw)
 
-    def get(self, url):
+    def _wait(self, url):
         host = urlparse(url).netloc
         with self.lock:
             wait = self.last.get(host, 0) + self.delay - time.time()
             self.last[host] = max(time.time(), self.last.get(host, 0) + self.delay)
         if wait > 0:
             time.sleep(wait)
+
+    def get_raw(self, url, max_bytes):
+        """One request, no redirect following, body capped. -> (status, content-type, bytes, location) or None."""
+        self._wait(url)
+        try:
+            with self.nofollow.stream("GET", url) as r:
+                data = b""
+                if r.status_code == 200:
+                    for chunk in r.iter_bytes():
+                        data += chunk
+                        if len(data) > max_bytes:
+                            return None
+                return r.status_code, r.headers.get("content-type", ""), data, r.headers.get("location", "")
+        except Exception:
+            return None
+
+    def get(self, url):
+        self._wait(url)
         try:
             r = self.client.get(url)
             return r.status_code, r.text[:400000], str(r.url)
@@ -380,13 +418,68 @@ def verify_profile(fetch, site, url, username, maigret_ids=None):
         extra["emails"] = emails
     sc = score_of(checks)
     if has_name and curl_ != url:
-        return Result("username", site, url, "Confirmed",
-                      f"2nd request HTTP {s}, page contains the username, {ctrl_note}", extra, sc, checks)
+        res = Result("username", site, url, "Confirmed",
+                     f"2nd request HTTP {s}, page contains the username, {ctrl_note}", extra, sc, checks)
+        attach_identity(res, fetch, body, url, username, cbody if cs == 200 else "")
+        return res
     sc = min(sc, 69)
     if has_name:
         return Result("username", site, url, "Possible", f"2nd request HTTP {s}, username on page, no control possible", extra, sc, checks)
-    return Result("username", site, url, "Possible",
-                  f"2nd request HTTP {s} but username not in page text (JS-rendered or redirect), {ctrl_note}", extra, sc, checks)
+    res = Result("username", site, url, "Possible",
+                 f"2nd request HTTP {s} but username not in page text (JS-rendered or redirect), {ctrl_note}", extra, sc, checks)
+    return api_upgrade(res, fetch, site, username, ctrl, body, url)
+
+
+def site_entry(site):
+    """Maigret's own record of a site (URL patterns, public API endpoint), or None."""
+    global _SITES
+    if _SITES is None:
+        _SITES = {}
+        try:
+            f = STATE / "sites.json"
+            if not f.exists():
+                import maigret
+                f = Path(maigret.__file__).parent / "resources" / "data.json"
+            _SITES = json.loads(f.read_text()).get("sites", {})
+        except Exception:
+            pass
+    return _SITES.get(site)
+
+
+_SITES = None
+
+
+def api_upgrade(res, fetch, site, username, ctrl, body, url):
+    """Possible + site has a public JSON/API endpoint in Maigret's data: ask it, real name vs made-up name."""
+    verdict, note, host = apiprobe.check(fetch, site_entry(site), username, ctrl)
+    if verdict == "confirmed":
+        res.label, res.score = "Confirmed", 80
+        res.checks = res.checks + [("api_probe_real_yes_fake_no", True, 40)]
+        res.reason = f"{note} (profile page is JS-rendered; API host {clean(host, 60)})"
+        res.extra["api_probe"] = "confirmed"
+        attach_identity(res, fetch, body, url, username, "")
+    elif verdict == "rejected":
+        res.label, res.score = "Flagged", 0
+        res.reason = f"{note}. Page said Possible only because it is JS-rendered."
+        res.extra["api_probe"] = "rejected"
+    elif note:
+        res.reason += f"; {note}"
+    return res
+
+
+def attach_identity(res, fetch, body, url, username, control_body):
+    """Store what identifies the person on this profile (avatar hash, name, bio, links) for grouping."""
+    try:
+        fp = identity.extract(body, url, username, res.site)
+        ctrl = identity.extract(control_body, url, "zq", res.site) if control_body else None
+        fp = identity.strip_generic(fp, ctrl)
+        av = identity.fetch_avatar(fetch, fp["image_url"]) if fp.get("image_url") else None
+        if av:
+            fp["avatar_sha"] = av
+        fp.pop("image_url", None)
+        res.extra["fp"] = {k: v for k, v in fp.items() if v not in ("", None, [])}
+    except Exception as e:
+        res.extra["fp_error"] = type(e).__name__
 
 
 def sites_args(args):
@@ -428,7 +521,7 @@ def run_maigret(username, args, outdir):
     cmd += ["--", username]
     say(f"{C['b']}Step 1/2: Maigret{C['0']} ({'all sites' if args.all_sites else ('selected sites' if '--site' in sites_args(args) else 'top ' + str(args.top_sites) + ' sites')}"
         f"{', ' + clean(args.sites) if args.sites else ''}, {args.connections} parallel connections, {args.timeout}s timeout)")
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    p = autolock.track_proc(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"))
     raw = []
     for line in p.stdout:
         raw.append(line)
@@ -547,6 +640,8 @@ def do_email(email, args, outdir):
         dom = clean(o.get("domain") or o.get("name") or "unknown", 80)
         url = host_url(o.get("domain"))
         extra = {k: clean(o.get(k)) for k in ("emailrecovery", "phoneNumber", "others") if o.get(k)}
+        if o.get("name"):
+            extra["module"] = clean(o.get("name"), 60)
         if o.get("rateLimit") or not o.get("exists"):
             continue
         s2 = second.get(o.get("name"))
@@ -675,6 +770,136 @@ def collect_leads(results, own):
     return [{"type": k, "value": v, "sources": sorted(s)} for (k, v), s in sorted(leads.items())]
 
 
+# ------------------------------------------------- false-positive marks
+MARKS_FILE = STATE / "marks.json"
+MARK_LIMIT = 2      # this many "wrong" marks on one site/module and the next --health-check disables it
+MARK_RE = re.compile(r"^(username|email):[A-Za-z0-9 ._\-]{1,60}$")
+
+
+def load_marks():
+    try:
+        d = json.loads(MARKS_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def norm_mark(spec):
+    spec = spec.strip()
+    if ":" not in spec:
+        spec = "username:" + spec
+    if not MARK_RE.match(spec):
+        raise ValueError("--mark-wrong takes a site name like GitHub or username:GitHub or email:twitter")
+    return spec
+
+
+def mark_wrong(spec, undo=False):
+    """Count one 'this result was wrong' for a site. Only the site name is stored, never what you searched."""
+    key = norm_mark(spec)
+    marks = load_marks()
+    cur = marks.get(key, {}).get("wrong", 0)
+    new = max(0, cur - 1) if undo else cur + 1
+    if new:
+        marks[key] = {"wrong": new, "last": datetime.now().strftime("%Y-%m-%d")}
+    else:
+        marks.pop(key, None)
+    ensure_dir(STATE)
+    MARKS_FILE.write_text(json.dumps(marks, indent=1, sort_keys=True))
+    os.chmod(MARKS_FILE, 0o600)
+    return key, new
+
+
+def mark_key(r):
+    if r.source == "email":
+        m = (r.extra or {}).get("module")
+        return f"email:{m}" if m else None
+    return f"username:{r.site}" if MARK_RE.match(f"username:{r.site}") else None
+
+
+def annotate_marks(results):
+    marks = load_marks()
+    for r in results:
+        k = mark_key(r)
+        n = marks.get(k, {}).get("wrong", 0) if k else 0
+        if n and r.label != "Flagged":
+            r.reason += f" [you marked this site wrong {n}x" + (", will be disabled by --health-check" if n >= MARK_LIMIT else "") + "]"
+
+
+def apply_marks(dbf):
+    """Health check step: sites/modules marked wrong MARK_LIMIT+ times get disabled. Returns (usernames, emails)."""
+    over = [k for k, v in load_marks().items() if v.get("wrong", 0) >= MARK_LIMIT]
+    users = sorted(k.split(":", 1)[1] for k in over if k.startswith("username:"))
+    mails = sorted(k.split(":", 1)[1] for k in over if k.startswith("email:"))
+    hit = []
+    if users and dbf.exists():
+        d = json.loads(dbf.read_text())
+        for u in users:
+            if u in d.get("sites", {}):
+                d["sites"][u]["disabled"] = True
+                hit.append(u)
+        dbf.write_text(json.dumps(d))
+    return hit, mails
+
+
+# --------------------------------------------------- archives and --compare
+ARCHIVE_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.tar\.gpg$")
+
+
+def read_archive(name):
+    name = Path(name).name
+    f = HISTORY / name
+    if not ARCHIVE_RE.match(name) or not f.is_file():
+        raise ValueError("needs the name of an archive inside history/ (see the 'Saved encrypted' line)")
+    data = decrypt(f.read_bytes(), get_passphrase())
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        for m in t.getmembers():
+            if m.name in ("report.html", "results.json", "results.csv") and m.isfile():
+                out[m.name] = t.extractfile(m).read()
+    return out
+
+
+def accounts(results):
+    return {(r["site"], r.get("url") or ""): r["label"] for r in results if r.get("label") != "Flagged"}
+
+
+def diff_results(old_name, old_js, new_results):
+    """Accounts new / gone / changed label between an older run and this one."""
+    old = accounts(old_js.get("results", []))
+    new = accounts([r.d() for r in new_results])
+    return {"against": old_name, "old_started": old_js.get("started"),
+            "new": sorted([{"site": k[0], "url": k[1], "label": v} for k, v in new.items() if k not in old], key=lambda x: x["site"]),
+            "gone": sorted([{"site": k[0], "url": k[1], "label": v} for k, v in old.items() if k not in new], key=lambda x: x["site"]),
+            "changed": sorted([{"site": k[0], "url": k[1], "from": old[k], "to": v} for k, v in new.items() if k in old and old[k] != v],
+                              key=lambda x: x["site"])}
+
+
+def latest_pair(old_name):
+    """--compare OLD alone: OLD against the newest later archive of the same input and type."""
+    old = json.loads(read_archive(old_name)["results.json"])
+    for f in sorted(HISTORY.glob("*.tar.gpg"), reverse=True):
+        if f.name <= Path(old_name).name:
+            break
+        try:
+            cand = json.loads(read_archive(f.name)["results.json"])
+        except Exception:
+            continue
+        if cand.get("input") == old.get("input") and cand.get("type") == old.get("type"):
+            return f.name, cand, old
+    return None, None, old
+
+
+def show_diff(d):
+    say(f"\n{C['b']}Changes since {clean(d['against'], 80)}{C['0']} (searched {clean(str(d.get('old_started')), 19)})")
+    for k, col, sign in (("new", C["g"], "+"), ("gone", C["r"], "-")):
+        for x in d[k]:
+            say(f"  {col}{sign} {k.upper():4}{C['0']} {clean(x['site'], 40):<28} {clean(x['url'])}  {C['d']}({x['label']}){C['0']}")
+    for x in d["changed"]:
+        say(f"  {C['y']}~ CHANGED{C['0']} {clean(x['site'], 40):<24} {x['from']} -> {x['to']}")
+    if not (d["new"] or d["gone"] or d["changed"]):
+        say("  No changes.")
+
+
 # ----------------------------------------------------------------- outputs
 def csv_safe(v):
     v = "" if v is None else str(v)
@@ -690,21 +915,24 @@ def make_csv(query, kind, results):
     return buf.getvalue()
 
 
-def make_json(kind, query, results, meta, leads, started):
+def make_json(kind, query, results, meta, leads, started, groups=None, diff=None):
     return json.dumps({"input": query, "type": kind, "started": started.isoformat(), "meta": meta,
-                       "leads": leads, "results": [r.d() for r in results]}, indent=2, ensure_ascii=False, default=str)
+                       "leads": leads, "identity_groups": groups or [], "diff": diff,
+                       "results": [r.d() for r in results]}, indent=2, ensure_ascii=False, default=str)
 
 
 CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'"
 
 
-def make_html(kind, query, results, meta, leads, started):
+def make_html(kind, query, results, meta, leads, started, groups=None, diff=None, lang="en"):
     E = html.escape
+    T = tr(lang)
 
-    def rows(items):
+    def rows(items, mark=True):
         if not items:
-            return "<p class=none>None.</p>"
-        out = ["<table><tr><th>Site</th><th>Score</th><th>Link</th><th>Why</th></tr>"]
+            return f"<p class=none>{E(T['none'])}</p>"
+        out = [f"<table><tr><th>{E(T['site'])}</th><th>{E(T['score'])}</th><th>{E(T['link'])}</th><th>{E(T['why'])}</th>"
+               + (f"<th>{E(T['wrong'])}</th>" if mark else "") + "</tr>"]
         for r in items:
             link = (f'<a href="{E(r.url, quote=True)}" rel="noopener noreferrer nofollow">{E(r.url)}</a>'
                     if safe_url(r.url) else (E(r.url) if r.url else ""))
@@ -712,41 +940,63 @@ def make_html(kind, query, results, meta, leads, started):
             ids = r.extra.get("ids") if isinstance(r.extra.get("ids"), dict) else None
             if ids:
                 ex = "<br><small>" + E(", ".join(f"{k}: {v}" for k, v in list(ids.items())[:6])) + "</small>"
-            other = {k: v for k, v in r.extra.items() if k != "ids" and v}
+            other = {k: v for k, v in r.extra.items() if k not in ("ids", "fp", "module", "api_probe") and v}
             if other:
                 ex += "<br><small>" + E(json.dumps(other, ensure_ascii=False)) + "</small>"
-            out.append(f"<tr><td>{E(str(r.site))}</td><td>{int(r.score)}</td><td>{link}</td><td>{E(str(r.reason))}{ex}</td></tr>")
+            mk = mark_key(r) if mark else None
+            mcell = (f"<td dir=ltr><code>./lookup.sh --mark-wrong {E(chr(39) + mk + chr(39))}</code></td>" if mk else "<td></td>") if mark else ""
+            out.append(f"<tr><td dir=ltr>{E(str(r.site))}</td><td>{int(r.score)}</td><td dir=ltr>{link}</td>"
+                       f"<td dir=auto>{E(str(r.reason))}{ex}</td>{mcell}</tr>")
         return "".join(out) + "</table>"
 
     g = {l: [r for r in results if r.label == l] for l in ("Confirmed", "Possible", "Flagged")}
     for l in g:
         g[l].sort(key=lambda r: -r.score)
     metahtml = "".join(f"<li><b>{E(str(k))}:</b> {E(str(v))}</li>" for k, v in meta.items() if k != "phoneinfoga_raw")
-    raw = (f"<h2>PhoneInfoga raw output</h2><pre>{E(meta.get('phoneinfoga_raw', ''))}</pre>" if meta.get("phoneinfoga_raw") else "")
+    raw = (f"<h2>{E(T['raw_h'])}</h2><pre dir=ltr>{E(meta.get('phoneinfoga_raw', ''))}</pre>" if meta.get("phoneinfoga_raw") else "")
     lh = ""
     if leads:
         li = []
         for i, l in enumerate(leads, 1):
             cmd = f"./lookup.sh '{l['value']}'" if l["type"] in ("username", "email") else ""
-            li.append(f"<tr><td>{i}</td><td>{E(l['type'])}</td><td>{E(l['value'])}</td>"
-                      f"<td>{E(', '.join(l['sources']))}</td><td>{('<code>'+E(cmd)+'</code>') if cmd else ''}</td></tr>")
-        lh = ("<h2>Leads (unverified pointers found in profile data)</h2>"
-              "<table><tr><th>#</th><th>Type</th><th>Value</th><th>Found on</th><th>Search it</th></tr>" + "".join(li) + "</table>")
-    doc = f"""<!doctype html><html><head><meta charset=utf-8>
+            li.append(f"<tr><td>{i}</td><td>{E(l['type'])}</td><td dir=ltr>{E(l['value'])}</td>"
+                      f"<td dir=ltr>{E(', '.join(l['sources']))}</td><td dir=ltr>{('<code>'+E(cmd)+'</code>') if cmd else ''}</td></tr>")
+        lh = (f"<h2>{E(T['leads_h'])}</h2><table><tr><th>{E(T['num'])}</th><th>{E(T['type'])}</th><th>{E(T['value'])}</th>"
+              f"<th>{E(T['found_on'])}</th><th>{E(T['search_it'])}</th></tr>" + "".join(li) + "</table>")
+    gh = ""
+    if groups:
+        parts = [f"<h2>{E(T['same_h'])}</h2><p>{E(T['same_note'])}</p>"]
+        for n, gr in enumerate(groups, 1):
+            ev = "".join(f"<li dir=auto>{E(e['value'])} <small dir=ltr>({E(', '.join(e['sites']))})</small></li>" for e in gr["evidence"])
+            parts.append(f"<h3>#{n} &middot; {E(T[gr['strength']])}</h3><p dir=ltr><b>{E(', '.join(gr['sites']))}</b></p>"
+                         f"<p>{E(T['evidence'])}:</p><ul>{ev}</ul>")
+        gh = "".join(parts)
+    dh = ""
+    if diff:
+        def lst(k, title):
+            if not diff[k]:
+                return ""
+            items = "".join(f"<li dir=ltr>{E(x['site'])} {E(x['url'])} ({E(x.get('label') or (x.get('from', '') + ' -> ' + x.get('to', '')))})</li>" for x in diff[k])
+            return f"<h3>{E(title)} ({len(diff[k])})</h3><ul>{items}</ul>"
+        body = lst("new", T["new"]) + lst("gone", T["gone"]) + lst("changed", T["changed"])
+        dh = f"<h2>{E(T['diff_h'])} <span dir=ltr>{E(diff['against'])}</span></h2>" + (body or f"<p class=none>{E(T['no_change'])}</p>")
+    doc = f"""<!doctype html><html lang="{T['lang']}" dir="{T['dir']}"><head><meta charset=utf-8>
 <meta http-equiv="Content-Security-Policy" content="{CSP}"><meta name=referrer content=no-referrer>
-<title>OSINT report {E(query)}</title>
-<style>body{{font:15px system-ui;margin:2em auto;max-width:1000px;padding:0 1em}}table{{border-collapse:collapse;width:100%}}
-td,th{{border-bottom:1px solid #ddd;padding:6px;text-align:left;vertical-align:top;word-break:break-word}}
-h2.c{{color:#0a7d2c}}h2.p{{color:#a86a00}}h2.f{{color:#b3261e}}.none{{color:#777}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}code{{background:#f4f4f4;padding:2px 4px}}td:nth-child(2),th:nth-child(2){{white-space:nowrap}}</style></head><body>
-<h1>OSINT report: {E(query)}</h1>
-<p>Type: <b>{E(kind)}</b> &middot; Started: {started:%Y-%m-%d %H:%M:%S} &middot; Confirmed {len(g['Confirmed'])} &middot; Possible {len(g['Possible'])} &middot; Flagged/skipped {len(g['Flagged'])}</p>
-<ul>{metahtml}</ul>
-<h2 class=c>Confirmed ({len(g['Confirmed'])})</h2>{rows(g['Confirmed'])}
-<h2 class=p>Possible ({len(g['Possible'])})</h2>{rows(g['Possible'])}
+<title>{E(T['title'])} {E(query)}</title>
+<style>body{{font:15px system-ui,"Segoe UI",Tahoma,sans-serif;margin:2em auto;max-width:1000px;padding:0 1em}}table{{border-collapse:collapse;width:100%}}
+td,th{{border-bottom:1px solid #ddd;padding:6px;text-align:start;vertical-align:top;word-break:break-word}}
+h2.c{{color:#0a7d2c}}h2.p{{color:#a86a00}}h2.f{{color:#b3261e}}.none{{color:#777}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}code{{background:#f4f4f4;padding:2px 4px}}td:nth-child(2),th:nth-child(2),td:first-child{{white-space:nowrap;word-break:normal}}td code{{font-size:12px}}</style></head><body>
+<h1>{E(T['title'])}: <bdi dir=ltr>{E(query)}</bdi></h1>
+<p>{E(T['type'])}: <b>{E(kind)}</b> &middot; {E(T['started'])}: {started:%Y-%m-%d %H:%M:%S} &middot; {E(T['confirmed'])} {len(g['Confirmed'])} &middot; {E(T['possible'])} {len(g['Possible'])} &middot; {E(T['flagged'])} {len(g['Flagged'])}</p>
+<ul dir=ltr>{metahtml}</ul>
+<h2 class=c>{E(T['confirmed'])} ({len(g['Confirmed'])})</h2>{rows(g['Confirmed'])}
+{gh}
+<h2 class=p>{E(T['possible'])} ({len(g['Possible'])})</h2>{rows(g['Possible'])}
+{dh}
 {lh}
-<h2 class=f>Flagged / skipped: errors, captchas, blocks, rejected ({len(g['Flagged'])})</h2>
-<p>These were NOT counted as matches.</p>{rows(g['Flagged'])}{raw}
-<p><small>Score 0-100 = weight of passed checks. Confirmed = re-checked with a second request and passed content checks. Possible = could not fully verify. Public data only; use responsibly and lawfully.</small></p>
+<h2 class=f>{E(T['flagged_h'])} ({len(g['Flagged'])})</h2>
+<p>{E(T['not_counted'])}</p>{rows(g['Flagged'], mark=False)}{raw}
+<p><small>{E(T['legend'])}</small></p>
 </body></html>"""
     return doc
 
@@ -763,7 +1013,7 @@ def view_html(doc, args):
     """Show a report: write it to a private temp dir, open it, wait, shred it."""
     if args.no_open or not os.environ.get("DISPLAY") or not shutil.which("xdg-open"):
         return
-    d = Path(tempfile.mkdtemp(prefix="osint-view-"))
+    d = autolock.mkdtemp("osint-view")
     f = d / "report.html"
     f.write_text(doc, encoding="utf-8")
     os.chmod(f, 0o600)
@@ -773,6 +1023,7 @@ def view_html(doc, args):
     else:
         time.sleep(5)
     secure_delete(d)
+    autolock.untrack(d)
 
 
 def export(dirpath, stem, doc, js, csvtext):
@@ -806,17 +1057,28 @@ def process(raw, args, depth=0):
                 show(r)
         meta["served_from_cache_seconds_old"] = age
     else:
-        workdir = Path(tempfile.mkdtemp(prefix="osint-work-"))  # 0700, shredded below
+        workdir = autolock.mkdtemp("osint-work")  # 0700, shredded below and by auto-lock on exit/crash/Ctrl+C
         try:
             started, results, meta = run_target(kind, norm, args, workdir)
         finally:
             workdir_files = {p.name: p.read_bytes() for p in workdir.rglob("*") if p.is_file() and p.stat().st_size < 5_000_000}
             secure_delete(workdir)
+            autolock.untrack(workdir)
         if use_store and not args.no_cache:
             cache_put(key, {"ts": time.time(), "kind": kind, "results": [r.d() for r in results], "meta": meta})
+    annotate_marks(results)
     leads = collect_leads(results, norm)
-    doc = make_html(kind, norm, results, meta, leads, started)
-    js = make_json(kind, norm, results, meta, leads, started)
+    groups = identity.group(results)
+    diff = None
+    if getattr(args, "compare", None):
+        old_js = json.loads(read_archive(args.compare)["results.json"])
+        if (old_js.get("input"), old_js.get("type")) != (norm, kind):
+            say(f"{C['y']}Note: {clean(args.compare, 60)} was a search for a different input/type; the comparison may not mean much.{C['0']}")
+        diff = diff_results(Path(args.compare).name, old_js, results)
+    lang = getattr(args, "lang", "en")
+    doc = make_html(kind, norm, results, meta, leads, started, groups, diff, lang)
+    js = make_json(kind, norm, results, meta, leads, started, groups, diff)
+    args._report = {"doc": doc, "json": js, "kind": kind, "input": norm}
     cs = make_csv(norm, kind, results)
     n = {l: sum(r.label == l for r in results) for l in ("Confirmed", "Possible", "Flagged")}
     say(f"\n{C['b']}Done.{C['0']} Confirmed: {n['Confirmed']}  Possible: {n['Possible']}  Flagged/skipped: {n['Flagged']}")
@@ -824,6 +1086,14 @@ def process(raw, args, depth=0):
         say(f"\n{C['b']}Leads{C['0']} (unverified pointers from profile data; search one with: ./lookup.sh '<value>')")
         for i, l in enumerate(leads, 1):
             say(f"  {i}. {l['type']:<8} {clean(l['value'])}  {C['d']}({clean(', '.join(l['sources']), 80)}){C['0']}")
+    if groups:
+        say(f"\n{C['b']}Likely the same person{C['0']} (Confirmed profiles that share evidence; a pointer, not proof)")
+        for n, gr in enumerate(groups, 1):
+            say(f"  #{n} [{gr['strength']}] {clean(', '.join(gr['sites']), 200)}")
+            for e in gr["evidence"]:
+                say(f"      {C['d']}- {clean(e['value'], 120)}{C['0']}")
+    if diff:
+        show_diff(diff)
     if use_store and not cached:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as t:
@@ -849,6 +1119,7 @@ def process(raw, args, depth=0):
             if c.isdigit() and 1 <= int(c) <= len(leads) and leads[int(c) - 1]["type"] in ("username", "email"):
                 a2 = argparse.Namespace(**vars(args))
                 a2.type = None
+                a2.compare = None
                 process(leads[int(c) - 1]["value"], a2, depth + 1)
     return results
 
@@ -904,9 +1175,13 @@ def health_check(args):
     asyncio.run(go())
     f = STATE / "email_disabled.json"
     old = set(json.loads(f.read_text()).get("disabled", [])) if f.exists() else set()
-    f.write_text(json.dumps({"disabled": sorted(old | bad), "unreliable_this_run": sorted(flaky - bad),
+    hit, marked_mail = apply_marks(dbf)
+    bad_all = bad | set(marked_mail)
+    if hit or marked_mail:
+        say(f"  disabled because you marked them wrong {MARK_LIMIT}+ times: {clean(', '.join(hit + marked_mail), 300)}")
+    f.write_text(json.dumps({"disabled": sorted(old | bad_all), "unreliable_this_run": sorted(flaky - bad),
                              "checked": datetime.now().isoformat(timespec="seconds"),
-                             "note": "disabled = said registered for a made-up address. No known-existing address is tested for email."}, indent=1))
+                             "note": "disabled = said registered for a made-up address, or marked wrong by you. No known-existing address is tested for email."}, indent=1))
     say(f"  disabled {len(bad)} email module(s) (said 'registered' for a fake address): {clean(', '.join(sorted(bad)), 300) or 'none'}")
     say(f"  {len(flaky - bad)} module(s) errored or were blocked in this run (not disabled; they are flagged at lookup time).")
     say(f"State saved in {STATE} (sites.json, email_disabled.json). Delete that folder to undo.")
@@ -947,6 +1222,13 @@ def build_parser():
     ap.add_argument("--view", metavar="FILE", help="decrypt a saved history archive (name in history/) and open its report")
     ap.add_argument("--export", metavar="DIR", help="also write plaintext report .html, .json and .csv into DIR")
     ap.add_argument("--health-check", action="store_true", help="test each site module against a known-existing and a known-fake account and disable wrong ones")
+    ap.add_argument("--lang", choices=["en", "ar"], default="en", help="report language: en, or ar (Arabic, right-to-left)")
+    ap.add_argument("--compare", metavar="ARCHIVE", help="show accounts new/gone since an older saved run (name in history/); with a target it runs a fresh search first")
+    ap.add_argument("--mark-wrong", metavar="SITE", help="tell the tool a result was wrong: GitHub, username:GitHub or email:twitter (stores the site name only)")
+    ap.add_argument("--unmark", metavar="SITE", help="take back one --mark-wrong")
+    ap.add_argument("--list-marks", action="store_true", help="show which sites you marked wrong")
+    ap.add_argument("--ui", action="store_true", help="start the local web UI on 127.0.0.1 only")
+    ap.add_argument("--port", type=int, default=8765, help="port for --ui (default 8765)")
     ap.add_argument("--no-follow", action="store_true", help="do not offer to search leads interactively")
     ap.add_argument("--no-open", action="store_true", help="do not try to open the report")
     return ap
@@ -961,6 +1243,48 @@ def main(argv=None):
         sys.exit(str(e))
     if not (1 <= args.timeout <= 120 and 0 <= args.delay <= 60 and 1 <= args.workers <= 50 and 1 <= args.connections <= 100 and 1 <= args.top_sites <= 20000):
         sys.exit("Option out of range.")
+    autolock.install(secure_delete, wipe=_PASS.clear)
+    swept = autolock.sweep_stale(secure_delete)
+    if swept:
+        say(f"{C['d']}Auto-lock: removed {swept} leftover temp folder(s) from an earlier run that was killed.{C['0']}")
+    if args.mark_wrong or args.unmark:
+        try:
+            key, n = mark_wrong(args.mark_wrong or args.unmark, undo=bool(args.unmark))
+        except ValueError as e:
+            sys.exit(str(e))
+        say(f"{key}: marked wrong {n}x" + (f" (the next --health-check disables it)" if n >= MARK_LIMIT else f" (disabled at {MARK_LIMIT})"))
+        return
+    if args.list_marks:
+        for k, v in sorted(load_marks().items()):
+            say(f"{k:<40} {v.get('wrong', 0)}x  last {v.get('last', '?')}")
+        if not load_marks():
+            say("No marks.")
+        return
+    if args.ui:
+        import webui
+        webui.serve(sys.modules[__name__], args.port)
+        return
+    if args.compare and args.no_history:
+        sys.exit("--compare reads saved runs, so it cannot be used with --no-history.")
+    if args.compare and not args.input and not args.file:
+        try:
+            newer, cand, old = latest_pair(args.compare)
+        except ValueError as e:
+            sys.exit(f"--compare: {e}")
+        if not newer:
+            sys.exit("No newer saved run of the same input and type. Search again with: ./lookup.sh '<target>' --compare " + Path(args.compare).name)
+        class R:  # minimal result objects for diff_results
+            pass
+        news = []
+        for x in cand.get("results", []):
+            r = R()
+            r.d = (lambda x=x: x)
+            news.append(r)
+        show_diff(diff_results(Path(args.compare).name, old, news))
+        say(f"(compared {Path(args.compare).name} with {newer})")
+        return
+    if args.compare:
+        args.refresh = True
     if args.purge is not None:
         if args.purge < 0:
             sys.exit("--purge needs a number of days >= 0")
