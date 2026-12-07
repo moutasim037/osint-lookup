@@ -1,0 +1,5 @@
+maigret==0.6.7
+holehe==1.61
+httpx==0.29.0
+phonenumbers==9.0.45
+socksio==1.0.0

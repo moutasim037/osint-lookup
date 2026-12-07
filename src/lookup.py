@@ -1,68 +1,285 @@
 #!/usr/bin/env python3
 """Free OSINT lookup: username (Maigret), email (holehe), phone (PhoneInfoga).
 
-Every hit is re-verified before it is shown as a match. Results are labelled
-Confirmed / Possible; errors, captchas and blocks are flagged, never counted.
-Only queries public endpoints, no CAPTCHA or block bypassing, no paid APIs.
+Every hit is re-verified before it is shown as a match and gets a 0-100 confidence
+score. Results are labelled Confirmed / Possible; errors, captchas and blocks are
+flagged, never counted. Only the sites being checked are contacted: no telemetry,
+no third-party APIs, no CAPTCHA or block bypassing, no password-recovery probes.
+History is stored encrypted (gpg, AES256). See README.md.
 """
-import argparse, asyncio, difflib, html, json, os, random, re, shutil, string
-import subprocess, sys, threading, time
+import argparse, asyncio, csv, difflib, getpass, hashlib, hmac, html, io, json, os
+import random, re, shutil, string, subprocess, sys, tarfile, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "history"
+STATE = ROOT / "state"
+CACHE_TTL = 24 * 3600
 UA = ("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
 
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
-PHONE_RE = re.compile(r"^\+?[\d\s().\-]{7,20}$")
+# ------------------------------------------------------------ input validation
+# Allow-lists. Nothing outside these patterns ever reaches a subprocess argument,
+# a file name, a URL or a report. No shell is used anywhere (argument lists only).
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9._\-]{0,63}$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}$")
+PHONE_RE = re.compile(r"^\+?[\d\s().\-]{7,25}$")
+SITE_RE = re.compile(r"^[A-Za-z0-9 ._\-]{1,40}$")
+PROXY_RE = re.compile(r"^(socks5h?|socks4a?|https?)://[A-Za-z0-9._~%:@\-\[\]]+(:\d{1,5})?/?$")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
-BLOCK_MARKERS = ["captcha", "cf-chl", "just a moment", "attention required",
-                 "access denied", "unusual traffic", "are you a robot",
-                 "verify you are human", "checking your browser", "pardon our interruption",
-                 "request blocked", "bot detection", "security check"]
-NOTFOUND_MARKERS = ["page not found", "user not found", "profile not found",
-                    "doesn't exist", "does not exist", "no such user", "account suspended",
-                    "this account doesn", "nothing here", "couldn't find", "could not find"]
+CATEGORIES = {  # --sites aliases -> Maigret tags
+    "social": "social", "dev": "coding", "coding": "coding", "gaming": "gaming", "video": "video",
+    "music": "music", "photo": "photo", "news": "news", "finance": "finance", "crypto": "crypto",
+    "blog": "blog", "forum": "forum", "art": "art", "sport": "sport", "tech": "tech",
+    "education": "education", "business": "business", "streaming": "streaming", "hobby": "hobby"}
+EMAIL_CATEGORIES = {  # --sites aliases -> holehe module folders
+    "social": ["social_media"], "dev": ["programing", "software"], "coding": ["programing"],
+    "music": ["music"], "shopping": ["shopping"], "jobs": ["jobs"], "forum": ["forum"],
+    "video": ["medias"], "media": ["medias"], "payment": ["payment"], "sport": ["sport"],
+    "learning": ["learning"], "mail": ["mails"], "software": ["software"]}
 
+
+def clean(s, n=300):
+    """Make untrusted text safe for a terminal (no escape sequences or bidi tricks)."""
+    return CTRL_RE.sub("?", str(s))[:n]
+
+
+def clean_ml(s, n=6000):
+    """Like clean() but keeps newlines and tabs (multi-line tool output)."""
+    return "".join(ch if ch in "\n\t" else CTRL_RE.sub("?", ch) for ch in str(s)[:n])
+
+
+def validate_target(raw, forced=None, region=None):
+    """Return (kind, normalized). Raises ValueError for anything not on the allow-list."""
+    s = (raw or "").strip()
+    if not s or len(s) > 254:
+        raise ValueError("empty or too long")
+    if CTRL_RE.search(s):
+        raise ValueError("control characters are not allowed")
+    kind = forced
+    if not kind:
+        if EMAIL_RE.match(s):
+            kind = "email"
+        elif PHONE_RE.match(s) and len(re.sub(r"\D", "", s)) >= 7 and (
+                s.startswith("+") or re.search(r"[\s().\-]", s) or s.isdigit()):
+            kind = "phone"
+        else:
+            kind = "username"
+    if kind == "email":
+        if not EMAIL_RE.match(s) or len(s) > 254:
+            raise ValueError("not a valid email address")
+        return kind, s
+    if kind == "username":
+        if not USERNAME_RE.match(s) or set(s) <= {"."}:
+            raise ValueError("username must be 1-64 chars of letters, digits, . _ - (not starting with -)")
+        return kind, s
+    if kind == "phone":
+        if not PHONE_RE.match(s):
+            raise ValueError("not a phone number")
+        import phonenumbers
+        try:
+            if s.startswith("+"):
+                pn = phonenumbers.parse(s)
+            elif region and re.match(r"^[A-Za-z]{2}$", region):
+                pn = phonenumbers.parse(s, region.upper())
+            else:
+                raise ValueError("phone numbers need a country code, e.g. +14155552671 (or --region US)")
+        except phonenumbers.NumberParseException as e:
+            raise ValueError(f"cannot parse phone number: {e}")
+        return kind, phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.E164)
+    raise ValueError("unknown type")
+
+
+def valid_proxy(p):
+    if p and not PROXY_RE.match(p):
+        raise ValueError("--proxy must look like socks5h://127.0.0.1:9050 (socks5, socks5h, socks4, http, https)")
+    return p
+
+
+def safe_url(u):
+    """Only plain http(s) URLs without whitespace/quotes may become links."""
+    return bool(u) and isinstance(u, str) and re.match(r"^https?://[^\s<>\"'`]{1,2000}$", u) is not None
+
+
+# ------------------------------------------------------------------ output
 C = {"g": "\033[32m", "y": "\033[33m", "r": "\033[31m", "d": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
     C = {k: "" for k in C}
 plock = threading.Lock()
+
+
 def say(msg=""):
     with plock:
         print(msg, flush=True)
 
-def detect(s):
-    s = s.strip()
-    if EMAIL_RE.match(s):
-        return "email"
-    if PHONE_RE.match(s) and len(re.sub(r"\D", "", s)) >= 7 and (s.startswith("+") or re.search(r"[\s().\-]", s) or s.isdigit()):
-        return "phone"
-    return "username"
 
 class Result:
-    def __init__(self, source, site, url, label, reason, extra=None):
+    def __init__(self, source, site, url, label, reason, extra=None, score=0, checks=None):
         self.source, self.site, self.url, self.label, self.reason = source, site, url, label, reason
-        self.extra = extra or {}
+        self.extra, self.score, self.checks = extra or {}, score, checks or []
+
     def d(self):
-        return self.__dict__
+        return dict(self.__dict__)
+
+    @staticmethod
+    def from_d(d):
+        return Result(d["source"], d["site"], d["url"], d["label"], d["reason"], d.get("extra"),
+                      d.get("score", 0), d.get("checks"))
+
+
+def score_of(checks):
+    """checks = [(name, passed, weight)] -> 0-100 by weight of passed checks."""
+    tot = sum(w for _, _, w in checks) or 1
+    return round(100 * sum(w for _, ok, w in checks if ok) / tot)
+
 
 def show(r):
     col = {"Confirmed": C["g"], "Possible": C["y"], "Flagged": C["r"]}[r.label]
-    say(f"  {col}[{r.label:9}]{C['0']} {r.site:<28} {r.url or ''}  {C['d']}{r.reason}{C['0']}")
+    say(f"  {col}[{r.label:9} {r.score:>3}]{C['0']} {clean(r.site, 40):<28} {clean(r.url or '')}  {C['d']}{clean(r.reason)}{C['0']}")
+
+
+# --------------------------------------------------- encryption / secure delete
+_PASS = {}
+
+
+def get_passphrase(confirm=False):
+    if "p" in _PASS:
+        return _PASS["p"]
+    pf = os.environ.get("OSINT_PASSPHRASE_FILE")
+    if pf:
+        p = Path(pf).read_text().splitlines()[0]
+    elif sys.stdin.isatty():
+        p = getpass.getpass("History passphrase (used to encrypt/decrypt saved results): ")
+        if confirm and not (HISTORY / "passcheck.key").exists():
+            if getpass.getpass("Repeat passphrase (first use, there is no recovery): ") != p:
+                sys.exit("Passphrases differ.")
+    else:
+        sys.exit("No terminal for the passphrase. Use --no-history, or set OSINT_PASSPHRASE_FILE=/path/to/file (chmod 600).")
+    if len(p) < 8:
+        sys.exit("Passphrase must be at least 8 characters.")
+    _PASS["p"] = p
+    chk = HISTORY / "passcheck.key"
+    ensure_dir(HISTORY)
+    if chk.exists():
+        try:
+            if decrypt(chk.read_bytes(), p) != b"osint-lookup-passphrase-check":
+                raise RuntimeError("mismatch")
+        except Exception:
+            _PASS.pop("p")
+            sys.exit("Wrong passphrase for this history folder. Nothing was read or written.")
+    else:
+        chk.write_bytes(encrypt(b"osint-lookup-passphrase-check", p))
+        os.chmod(chk, 0o600)
+    return p
+
+
+def _gpg(args, data, passphrase):
+    r, w = os.pipe()
+    os.write(w, (passphrase + "\n").encode())
+    os.close(w)
+    try:
+        p = subprocess.run(["gpg", "--batch", "--yes", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
+                            "--passphrase-fd", str(r)] + args, input=data, capture_output=True, pass_fds=(r,), timeout=120)
+    finally:
+        os.close(r)
+    if p.returncode != 0:
+        raise RuntimeError("gpg failed: " + clean(p.stderr.decode("utf-8", "replace"), 200))
+    return p.stdout
+
+
+def encrypt(data, passphrase):
+    if not shutil.which("gpg"):
+        sys.exit("gpg not found. Install it: sudo apt install gnupg")
+    return _gpg(["--symmetric", "--cipher-algo", "AES256", "--s2k-mode", "3", "--s2k-count", "65011712", "-o", "-"],
+                data, passphrase)
+
+
+def decrypt(data, passphrase):
+    return _gpg(["--decrypt", "-o", "-"], data, passphrase)
+
+
+def secure_delete(path):
+    """Overwrite with random bytes, fsync, then unlink. Best effort: SSD wear levelling and
+    journaling/snapshot file systems can keep old copies; full-disk encryption is the real protection."""
+    path = Path(path)
+    if path.is_dir() and not path.is_symlink():
+        for c in path.iterdir():
+            secure_delete(c)
+        path.rmdir()
+        return
+    try:
+        if path.is_file() and not path.is_symlink():
+            size = path.stat().st_size
+            with open(path, "r+b", buffering=0) as f:
+                for _ in range(2):
+                    f.seek(0)
+                    left = size
+                    while left > 0:
+                        n = min(left, 1 << 20)
+                        f.write(os.urandom(n))
+                        left -= n
+                    os.fsync(f.fileno())
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def ensure_dir(p):
+    p.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(p, 0o700)
+    return p
+
+
+def purge(days):
+    n = 0
+    if HISTORY.exists():
+        cutoff = time.time() - days * 86400
+        for f in HISTORY.glob("*.gpg"):
+            if f.is_file() and f.stat().st_mtime <= cutoff:
+                secure_delete(f)
+                n += 1
+    say(f"Purged {n} encrypted file(s) older than {days} day(s) (history archives and cache entries).")
+    return n
+
+
+def cache_key(kind, norm, opts):
+    return hmac.new(get_passphrase().encode(), f"{kind}|{norm}|{opts}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+def cache_get(key):
+    f = HISTORY / f"cache_{key}.json.gpg"
+    if not f.exists() or time.time() - f.stat().st_mtime > CACHE_TTL:
+        return None
+    try:
+        d = json.loads(decrypt(f.read_bytes(), get_passphrase()))
+    except Exception:
+        return None
+    return d
+
+
+def cache_put(key, payload):
+    ensure_dir(HISTORY)
+    f = HISTORY / f"cache_{key}.json.gpg"
+    f.write_bytes(encrypt(json.dumps(payload, default=str).encode(), get_passphrase()))
+    os.chmod(f, 0o600)
+
 
 # ---------------------------------------------------------------- username
 class Fetcher:
     """httpx client with per-host rate limiting (min delay between requests)."""
-    def __init__(self, timeout, delay):
+
+    def __init__(self, timeout, delay, proxy=None):
         import httpx
-        self.httpx = httpx
-        self.client = httpx.Client(timeout=timeout, follow_redirects=True,
-                                   headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8"})
+        kw = {"proxy": proxy} if proxy else {}
+        self.client = httpx.Client(timeout=timeout, follow_redirects=True, trust_env=False,
+                                   headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8"}, **kw)
         self.delay, self.last, self.lock = delay, {}, threading.Lock()
+
     def get(self, url):
         host = urlparse(url).netloc
         with self.lock:
@@ -76,9 +293,20 @@ class Fetcher:
         except Exception as e:
             return None, "", f"{type(e).__name__}"
 
+
+BLOCK_MARKERS = ["captcha", "cf-chl", "just a moment", "attention required",
+                 "access denied", "unusual traffic", "are you a robot",
+                 "verify you are human", "checking your browser", "pardon our interruption",
+                 "request blocked", "bot detection", "security check"]
+NOTFOUND_MARKERS = ["page not found", "user not found", "profile not found",
+                    "doesn't exist", "does not exist", "no such user", "account suspended",
+                    "this account doesn", "nothing here", "couldn't find", "could not find"]
+
+
 def strip_html(t):
     t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", t)
     return re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", t))[:30000]
+
 
 def blocked(status, body):
     if status in (401, 403, 429, 503, 999, 451):
@@ -86,30 +314,54 @@ def blocked(status, body):
     title = (re.search(r"(?is)<title[^>]*>(.*?)</title>", body) or [0, ""])[1].lower()
     text = strip_html(body).lower()
     for m in BLOCK_MARKERS:
-        # only visible text/title count, and only on short pages: real profiles merely
-        # containing the word in scripts or footers must not be rejected
         if m in title or (m in text and len(text) < 1500):
             return f"challenge/block page ('{m}')"
     return None
 
-def verify_profile(fetch, site, url, username):
-    """Second, independent request + content checks. Returns Result."""
+
+def find_emails(text, site_host):
+    out = []
+    for m in re.finditer(r"[A-Za-z0-9._%+\-]{1,40}@[A-Za-z0-9\-]{1,40}(?:\.[A-Za-z0-9\-]{1,40}){1,3}", text):
+        e = m.group(0).strip(".")
+        low = e.lower()
+        dom = low.split("@")[1]
+        if re.search(r"(noreply|no-reply|example\.|sentry|support@|privacy@|abuse@|press@|\.png|\.jpg|\.gif|\.svg|\.webp)", low):
+            continue
+        if site_host and dom.endswith(site_host.replace("www.", "")):
+            continue
+        if EMAIL_RE.match(e) and e not in out:
+            out.append(e)
+    return out[:3]
+
+
+def control_url(url, username, ctrl):
+    """Swap the username for a made-up one in the URL path/query only, never in the host."""
+    sp = urlsplit(url)
+    def sub(part):
+        return part.replace(quote(username), ctrl).replace(username, ctrl)
+    new = sp._replace(path=sub(sp.path), query=sub(sp.query), fragment=sub(sp.fragment))
+    return urlunsplit(new)
+
+
+def verify_profile(fetch, site, url, username, maigret_ids=None):
+    """Second, independent request + content checks. Returns Result with a score."""
+    checks = [("maigret_claimed", True, 10)]
     s, body, final = fetch.get(url)
     if s is None:
-        return Result("username", site, url, "Flagged", f"re-check failed: {final}")
+        return Result("username", site, url, "Flagged", f"re-check failed: {final}", score=0)
     b = blocked(s, body)
     if b:
-        return Result("username", site, url, "Flagged", "re-check " + b)
+        return Result("username", site, url, "Flagged", "re-check " + b, score=0)
     if s >= 400:
-        return Result("username", site, url, "Flagged", f"re-check returned HTTP {s}, likely not a real profile (rejected)")
+        return Result("username", site, url, "Flagged", f"re-check returned HTTP {s}, likely not a real profile (rejected)", score=0)
     text = strip_html(body)
     title = (re.search(r"(?is)<title[^>]*>(.*?)</title>", body) or [0, ""])[1].lower()
     for m in NOTFOUND_MARKERS:
         if m in title or (m in text.lower() and len(text) < 3000):
-            return Result("username", site, url, "Flagged", f"page says '{m}' (rejected as false positive)")
-    # control request: same URL pattern with a username that cannot exist
+            return Result("username", site, url, "Flagged", f"page says '{m}' (rejected as false positive)", score=0)
+    checks += [("recheck_ok", True, 25), ("no_notfound_text", True, 10)]
     ctrl = "zq" + "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
-    curl_ = url.replace(quote(username), ctrl).replace(username, ctrl)
+    curl_ = control_url(url, username, ctrl)
     cs, cbody, _ = fetch.get(curl_) if curl_ != url else (None, "", "")
     has_name = username.lower() in unquote(body).lower()
     same = None
@@ -117,49 +369,86 @@ def verify_profile(fetch, site, url, username):
         same = difflib.SequenceMatcher(None, strip_html(cbody)[:8000], text[:8000]).quick_ratio()
     if cs == 200 and same is not None and same > 0.97:
         return Result("username", site, url, "Flagged",
-                      "site serves the same page for a made-up username (cannot tell, not counted)")
+                      "site serves the same page for a made-up username (cannot tell, not counted)", score=0)
+    ctrl_ok = bool(cs) and (cs != 200 or same is not None)
+    checks += [("name_in_page", has_name, 30), ("control_differs", ctrl_ok, 25)]
     ctrl_note = (f"made-up username gives HTTP {cs}" if cs and cs != 200 else
                  "made-up username gives a different page" if cs == 200 else "no control available")
+    extra = {}
+    emails = find_emails(text, urlparse(url).netloc)
+    if emails:
+        extra["emails"] = emails
+    sc = score_of(checks)
     if has_name and curl_ != url:
         return Result("username", site, url, "Confirmed",
-                      f"2nd request HTTP {s}, page contains the username, {ctrl_note}")
+                      f"2nd request HTTP {s}, page contains the username, {ctrl_note}", extra, sc, checks)
+    sc = min(sc, 69)
     if has_name:
-        return Result("username", site, url, "Possible", f"2nd request HTTP {s}, username on page, no control possible")
+        return Result("username", site, url, "Possible", f"2nd request HTTP {s}, username on page, no control possible", extra, sc, checks)
     return Result("username", site, url, "Possible",
-                  f"2nd request HTTP {s} but username not in page text (JS-rendered or redirect), {ctrl_note}")
+                  f"2nd request HTTP {s} but username not in page text (JS-rendered or redirect), {ctrl_note}", extra, sc, checks)
+
+
+def sites_args(args):
+    """--sites -> Maigret flags. Categories become --tags, names become --site. No mixing."""
+    if not args.sites:
+        return []
+    items = [x.strip() for x in args.sites.split(",") if x.strip()]
+    cats = [CATEGORIES[x.lower()] for x in items if x.lower() in CATEGORIES]
+    names = [x for x in items if x.lower() not in CATEGORIES]
+    if cats and names:
+        sys.exit("--sites: use either categories or site names, not both.")
+    for n in names:
+        if not SITE_RE.match(n):
+            sys.exit(f"--sites: bad site name {clean(n, 40)!r}")
+    out = []
+    if cats:
+        out += ["--tags", ",".join(dict.fromkeys(cats))]
+    for n in names:
+        out += ["--site", n]
+    return out
+
+
+def maigret_db():
+    f = STATE / "sites.json"
+    return ["--db", str(f)] if f.exists() else []
+
 
 def run_maigret(username, args, outdir):
     exe = shutil.which("maigret", path=str(Path(sys.executable).parent)) or "maigret"
-    mdir = outdir / "maigret"
-    mdir.mkdir(parents=True, exist_ok=True)
-    cmd = [exe, username, "--timeout", str(args.timeout), "--retries", "1",
+    mdir = ensure_dir(outdir / "maigret")
+    cmd = [exe, "--timeout", str(args.timeout), "--retries", "1",
            "-n", str(args.connections), "--no-recursion", "--no-progressbar", "--no-color",
-           "-J", "simple", "--folderoutput", str(mdir)]
-    if not args.all_sites:
+           "--no-autoupdate", "-J", "simple", "--folderoutput", str(mdir)] + maigret_db()
+    if args.proxy:
+        cmd += ["--proxy", args.proxy]
+    if not args.all_sites and "--site" not in sites_args(args):
         cmd += ["--top-sites", str(args.top_sites)]
-    say(f"{C['b']}Step 1/2: Maigret{C['0']} ({'all sites' if args.all_sites else 'top ' + str(args.top_sites) + ' sites'}, "
-        f"{args.connections} parallel connections, {args.timeout}s timeout)")
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    cmd += sites_args(args)
+    cmd += ["--", username]
+    say(f"{C['b']}Step 1/2: Maigret{C['0']} ({'all sites' if args.all_sites else ('selected sites' if '--site' in sites_args(args) else 'top ' + str(args.top_sites) + ' sites')}"
+        f"{', ' + clean(args.sites) if args.sites else ''}, {args.connections} parallel connections, {args.timeout}s timeout)")
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     raw = []
     for line in p.stdout:
         raw.append(line)
         if line.startswith("[+]") or line.startswith("[!]"):
-            say("  maigret " + line.rstrip())
+            say("  maigret " + clean(line.rstrip()))
         if line.startswith("[!] Too many errors"):
-            args._mg_warn.append(line.strip()[4:])
+            args._mg_warn.append(clean(line.strip()[4:]))
     p.wait()
     (outdir / "maigret.log").write_text("".join(raw))
     jf = next(iter(mdir.glob("report_*_simple.json")), None)
     if not jf:
         say(f"{C['r']}Maigret produced no report (see maigret.log){C['0']}")
-        return [], {}
-    return json.loads(jf.read_text()), {}
+        return {}
+    return json.loads(jf.read_text())
+
 
 def do_username(username, args, outdir):
     args._mg_warn = []
-    data, _ = run_maigret(username, args, outdir)
-    results, errors = [], []
-    claimed = []
+    data = run_maigret(username, args, outdir)
+    results, errors, claimed = [], [], []
     for site, v in (data or {}).items():
         st = v.get("status", {})
         s = st.get("status")
@@ -167,9 +456,9 @@ def do_username(username, args, outdir):
             claimed.append((site, v.get("url_user") or st.get("url")))
         elif s == "Unknown":
             errors.append(Result("username", site, v.get("url_user"), "Flagged",
-                                 f"site error/block, skipped: {st.get('error') or st.get('context') or 'unknown'}"))
+                                 f"site error/block, skipped: {clean(st.get('error') or st.get('context') or 'unknown', 120)}"))
     say(f"\n{C['b']}Re-verifying {len(claimed)} Maigret hit(s){C['0']} (second request + page content + made-up-username control, {args.delay}s per-host delay)")
-    fetch = Fetcher(args.timeout, args.delay)
+    fetch = Fetcher(args.timeout, args.delay, args.proxy)
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {ex.submit(verify_profile, fetch, site, url, username): site for site, url in claimed}
         for f in as_completed(futs):
@@ -177,11 +466,13 @@ def do_username(username, args, outdir):
                 r = f.result()
             except Exception as e:
                 r = Result("username", futs[f], None, "Flagged", f"verification crashed: {type(e).__name__}")
-            r.extra["ids"] = (data.get(r.site, {}).get("status", {}) or {}).get("ids", {})
+            ids = (data.get(r.site, {}).get("status", {}) or {}).get("ids", {})
+            if isinstance(ids, dict) and ids:
+                r.extra["ids"] = {clean(k, 40): clean(v if not isinstance(v, (list, tuple)) else ", ".join(map(str, v)), 200)
+                                  for k, v in list(ids.items())[:12]}
             show(r)
             results.append(r)
-    for e in errors:
-        results.append(e)
+    results += errors
     if errors:
         say(f"  {C['d']}{len(errors)} site(s) returned errors/blocks and were skipped (listed in report){C['0']}")
     meta = {"sites_hit_by_maigret": len(claimed), "sites_errored_in_json": len(errors)}
@@ -189,14 +480,45 @@ def do_username(username, args, outdir):
         meta[f"maigret_warning_{i+1}"] = w + " (those sites were skipped by Maigret, not counted as matches)"
     return results, meta
 
+
 # ------------------------------------------------------------------- email
-def do_email(email, args, outdir):
-    import httpx
+def email_modules(args):
     import holehe.core as hc
     import holehe.modules as hm
-    say(f"{C['b']}Step 1/1: holehe{C['0']} (password-recovery probes disabled, {args.workers} parallel, {args.timeout}s timeout)")
     mods = hc.get_functions(hc.import_submodules(hm), type("A", (), {"nopasswordrecovery": True})())
-    results, lock = [], threading.Lock()
+    off = set()
+    f = STATE / "email_disabled.json"
+    if f.exists():
+        off = set(json.loads(f.read_text()).get("disabled", []))
+    mods = [m for m in mods if m.__name__ not in off]
+    if args.sites:
+        items = [x.strip().lower() for x in args.sites.split(",") if x.strip()]
+        folders, names = [], []
+        for i in items:
+            if i in EMAIL_CATEGORIES:
+                folders += EMAIL_CATEGORIES[i]
+            elif SITE_RE.match(i):
+                names.append(i)
+            else:
+                sys.exit(f"--sites: bad name {clean(i, 40)!r}")
+        mods = [m for m in mods if m.__module__.split(".")[2:3] and (
+            m.__module__.split(".")[2] in folders or m.__name__.lower() in names)]
+        if not mods:
+            sys.exit("--sites: no email module matched. Categories: " + ", ".join(sorted(EMAIL_CATEGORIES)))
+    return hc, mods
+
+
+def host_url(domain):
+    """https://domain only for a real host name; holehe sometimes returns none (then no link, site = module name)."""
+    d = str(domain or "")
+    return f"https://{d}" if re.match(r"^[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+$", d) else None
+
+
+def do_email(email, args, outdir):
+    import httpx
+    hc, mods = email_modules(args)
+    say(f"{C['b']}Step 1/1: holehe{C['0']} ({len(mods)} sites, password-recovery probes disabled, {args.workers} parallel, {args.timeout}s timeout)")
+    results = []
 
     async def one(client, mod, sem, delay):
         async with sem:
@@ -207,84 +529,73 @@ def do_email(email, args, outdir):
 
     async def run_all(modlist):
         sem = asyncio.Semaphore(args.workers)
-        async with httpx.AsyncClient(timeout=args.timeout, headers={"User-Agent": UA}) as client:
+        kw = {"proxy": args.proxy} if args.proxy else {}
+        async with httpx.AsyncClient(timeout=args.timeout, headers={"User-Agent": UA}, trust_env=False, **kw) as client:
             return await asyncio.gather(*[one(client, m, sem, args.delay * 3) for m in modlist])
 
     first = [o for o in asyncio.run(run_all(mods)) if o]
-    byname = {m.__name__: m for m in mods}
     pos = [o for o in first if o.get("exists") and not o.get("rateLimit")]
     say(f"  pass 1 done: {len(first)} sites queried, {len(pos)} positive. Re-verifying positives with a second request...")
     time.sleep(2)
-    modmap = {}
-    for m in mods:
-        modmap[m.__name__] = m
+    modmap = {m.__name__: m for m in mods}
     second = {}
     if pos:
-        sub = [modmap[o["name"]] for o in pos if o["name"] in modmap]
-        for o in asyncio.run(run_all(sub)):
+        for o in asyncio.run(run_all([modmap[o["name"]] for o in pos if o["name"] in modmap])):
             if o:
                 second[o["name"]] = o
     for o in first:
-        name, dom = o.get("name"), o.get("domain") or o.get("name")
-        url = f"https://{dom}"
-        extra = {k: o.get(k) for k in ("emailrecovery", "phoneNumber", "others") if o.get(k)}
-        if o.get("rateLimit"):
-            continue  # listed once below as Flagged
-        elif o.get("exists"):
-            s2 = second.get(name)
-            if s2 and s2.get("exists") and not s2.get("rateLimit"):
-                r = Result("email", dom, url, "Confirmed",
-                           "site's own sign-up/login check said 'registered' in two separate requests", extra)
-            elif s2 and s2.get("rateLimit"):
-                r = Result("email", dom, url, "Possible", "positive once, second request blocked/rate-limited", extra)
-            else:
-                r = Result("email", dom, url, "Possible", "positive once, second request disagreed (unstable)", extra)
-        else:
+        dom = clean(o.get("domain") or o.get("name") or "unknown", 80)
+        url = host_url(o.get("domain"))
+        extra = {k: clean(o.get(k)) for k in ("emailrecovery", "phoneNumber", "others") if o.get(k)}
+        if o.get("rateLimit") or not o.get("exists"):
             continue
+        s2 = second.get(o.get("name"))
+        if s2 and s2.get("exists") and not s2.get("rateLimit"):
+            checks = [("first_pass", True, 40), ("second_pass", True, 40), ("no_page_evidence_cap", False, 10)]
+            r = Result("email", dom, url, "Confirmed",
+                       "site's own sign-up/login check said 'registered' in two separate requests", extra, score_of(checks), checks)
+        elif s2 and s2.get("rateLimit"):
+            checks = [("first_pass", True, 40), ("second_pass", False, 40), ("not_blocked", False, 20)]
+            r = Result("email", dom, url, "Possible", "positive once, second request blocked/rate-limited", extra, score_of(checks), checks)
+        else:
+            checks = [("first_pass", True, 40), ("second_pass", False, 40), ("stable", False, 20)]
+            r = Result("email", dom, url, "Possible", "positive once, second request disagreed (unstable)", extra, score_of(checks), checks)
         show(r)
         results.append(r)
     flagged = [o for o in first if o.get("rateLimit")]
     for o in flagged:
-        results.append(Result("email", o.get("domain") or o.get("name"), f"https://{o.get('domain')}",
+        dom = clean(o.get("domain") or o.get("name"), 80)
+        results.append(Result("email", dom, host_url(o.get("domain")),
                               "Flagged", "rate-limited, blocked or errored, not counted"))
     if flagged:
         say(f"  {C['y']}{len(flagged)} of {len(first)} sites rate-limited/errored/blocked and skipped, NOT counted as matches (listed in report).{C['0']}")
-        say(f"  {C['d']}Many blocks usually mean your IP is flagged (VPN/datacenter). Try again later or from your home connection; this tool does not bypass blocks.{C['0']}")
+        say(f"  {C['d']}Many blocks usually mean your IP is flagged (VPN/datacenter). Try again later; this tool does not bypass blocks.{C['0']}")
     if not any(r.label != "Flagged" for r in results):
         say(f"  No registered accounts found among the sites that answered ({len(first) - len(flagged)} sites).")
     say(f"  {C['d']}Note: holehe asks each site's sign-up/reset endpoint, so there is no profile page to re-read; "
-        f"'Confirmed' means two consistent answers.{C['0']}")
+        f"'Confirmed' means two consistent answers (max score 80).{C['0']}")
     return [r for r in results if r.label != "Flagged"] + [r for r in results if r.label == "Flagged"], \
         {"sites_queried": len(first), "positives_first_pass": len(pos)}
 
+
 # ------------------------------------------------------------------- phone
+LINE_TYPES = {0: "FIXED_LINE", 1: "MOBILE", 2: "FIXED_LINE_OR_MOBILE", 3: "TOLL_FREE", 4: "PREMIUM_RATE",
+              5: "SHARED_COST", 6: "VOIP", 7: "PERSONAL_NUMBER", 8: "PAGER", 9: "UAN", 10: "VOICEMAIL", 99: "UNKNOWN"}
+
+
 def do_phone(number, args, outdir):
     import phonenumbers
     from phonenumbers import carrier, geocoder, timezone as tz
     say(f"{C['b']}Step 1/1: PhoneInfoga + phonenumbers{C['0']}")
-    num = number.strip()
-    if not num.startswith("+"):
-        if args.region:
-            pn = phonenumbers.parse(num, args.region.upper())
-            num = phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.E164)
-        else:
-            say(f"{C['r']}Phone numbers need a country code, e.g. +14155552671 (or pass --region US).{C['0']}")
-            sys.exit(2)
-    results, meta = [], {}
-    try:
-        pn = phonenumbers.parse(num)
-        valid = phonenumbers.is_valid_number(pn)
-        meta = {"e164": phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.E164),
-                "international": phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.INTERNATIONAL),
-                "valid": valid, "possible": phonenumbers.is_possible_number(pn),
-                "country": geocoder.description_for_number(pn, "en"),
-                "region_code": phonenumbers.region_code_for_number(pn),
-                "carrier_original": carrier.name_for_number(pn, "en") or "unknown",
-                "line_type": {0: "FIXED_LINE", 1: "MOBILE", 2: "FIXED_LINE_OR_MOBILE", 3: "TOLL_FREE", 4: "PREMIUM_RATE", 5: "SHARED_COST", 6: "VOIP", 7: "PERSONAL_NUMBER", 8: "PAGER", 9: "UAN", 10: "VOICEMAIL", 99: "UNKNOWN"}.get(phonenumbers.number_type(pn), "UNKNOWN"),
-                "timezones": list(tz.time_zones_for_number(pn))}
-    except Exception as e:
-        say(f"{C['r']}Could not parse number: {e}{C['0']}")
-        sys.exit(2)
+    pn = phonenumbers.parse(number)
+    meta = {"e164": phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.E164),
+            "international": phonenumbers.format_number(pn, phonenumbers.PhoneNumberFormat.INTERNATIONAL),
+            "valid": phonenumbers.is_valid_number(pn), "possible": phonenumbers.is_possible_number(pn),
+            "country": geocoder.description_for_number(pn, "en"),
+            "region_code": phonenumbers.region_code_for_number(pn),
+            "carrier_original": carrier.name_for_number(pn, "en") or "unknown",
+            "line_type": LINE_TYPES.get(phonenumbers.number_type(pn), "UNKNOWN"),
+            "timezones": list(tz.time_zones_for_number(pn))}
     for k, v in meta.items():
         say(f"  {k:<17} {v}")
     say(f"  {C['d']}Carrier is the ORIGINAL assigned carrier; numbers can be ported to another carrier.{C['0']}")
@@ -297,69 +608,330 @@ def do_phone(number, args, outdir):
     if not exe:
         say(f"{C['r']}PhoneInfoga binary not found (run ./install.sh). Showing phonenumbers data only.{C['0']}")
     else:
-        say("  running PhoneInfoga scanners (local, ovh, googlesearch)...")
+        say("  running PhoneInfoga local scanner and link generator (ovh, numverify, googlecse are disabled: they call third parties)...")
         try:
-            p = subprocess.run([str(exe), "scan", "-n", meta["e164"]], capture_output=True, text=True, timeout=90)
+            p = subprocess.run([str(exe), "scan", "-D", "ovh", "-D", "numverify", "-D", "googlecse",
+                                "-n", meta["e164"]], capture_output=True, text=True, timeout=90,
+                               env={"PATH": os.environ.get("PATH", ""), "HOME": str(outdir)})
             pi_text = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout + p.stderr)
         except Exception as e:
             pi_text = f"PhoneInfoga failed: {type(e).__name__}"
         (outdir / "phoneinfoga.txt").write_text(pi_text)
-        say(pi_text.strip().replace("\n\n", "\n"))
-    # Public-footprint search links: generated only, never auto-fetched (search engines block bots).
-    urls = list(dict.fromkeys(re.findall(r"URL:\s*(\S+)", pi_text)))
-    for u in urls:
+        loc = pi_text.split("Results for local", 1)
+        n_links = len(re.findall(r"URL:\s*\S+", pi_text))
+        say(f"  {n_links} public-footprint search links generated (listed in the report, never fetched by this tool)")
+        if len(loc) == 2:
+            say("  Results for local:\n  " + clean_ml(loc[1].strip().replace("\n\n", "\n"), 1500).replace("\n", "\n  "))
+    results = []
+    for u in list(dict.fromkeys(re.findall(r"URL:\s*(\S+)", pi_text))):
         q = re.search(r"site%3A([\w.\-]+)", u)
-        r = Result("phone", q.group(1) if q else "search", u, "Possible",
-                   "search link only: open it to check manually, nothing was fetched by this tool")
+        checks = [("link_only", False, 100)]
+        r = Result("phone", clean(q.group(1) if q else "search", 60), u if safe_url(u) else None, "Possible",
+                   "search link only: open it to check manually, nothing was fetched by this tool", {}, 15, checks)
         results.append(r)
     meta["phoneinfoga_raw"] = pi_text
     return results, meta
 
-# -------------------------------------------------------------------- html
-def make_html(kind, query, results, meta, started, outdir):
+
+# ------------------------------------------------------------------- leads
+def collect_leads(results, own):
+    """Emails, usernames and profile links found in verified profile data. Unverified pointers."""
+    leads = {}
+
+    def add(kind, value, site):
+        value = str(value).strip()[:120]
+        if not value or value.lower() == own.lower():
+            return
+        try:
+            if kind == "username":
+                validate_target(value, "username")
+            elif kind == "email":
+                validate_target(value, "email")
+            elif kind == "link":
+                if not safe_url(value):
+                    return
+        except ValueError:
+            return
+        leads.setdefault((kind, value), set()).add(site)
+
+    for r in results:
+        if r.label == "Flagged":
+            continue
+        for e in r.extra.get("emails", []) or []:
+            add("email", e, r.site)
+        ids = r.extra.get("ids") if isinstance(r.extra.get("ids"), dict) else {}
+        for k, v in ids.items():
+            kl = k.lower()
+            parts = [x.strip() for x in str(v).split(",")]
+            for x in parts:
+                if kl in ("email", "emails"):
+                    add("email", x, r.site)
+                elif kl in ("username", "nickname", "login"):
+                    add("username", x, r.site)
+                elif kl in ("fullname", "name", "full_name"):
+                    leads.setdefault(("name", x[:80]), set()).add(r.site)
+                elif kl in ("links", "other_links", "website", "blog", "homepage", "url") and x.startswith("http"):
+                    add("link", x, r.site)
+    return [{"type": k, "value": v, "sources": sorted(s)} for (k, v), s in sorted(leads.items())]
+
+
+# ----------------------------------------------------------------- outputs
+def csv_safe(v):
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+def make_csv(query, kind, results):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["input", "type", "site", "url", "label", "score", "reason"])
+    for r in results:
+        w.writerow([csv_safe(query), kind, csv_safe(r.site), csv_safe(r.url), r.label, r.score, csv_safe(r.reason)])
+    return buf.getvalue()
+
+
+def make_json(kind, query, results, meta, leads, started):
+    return json.dumps({"input": query, "type": kind, "started": started.isoformat(), "meta": meta,
+                       "leads": leads, "results": [r.d() for r in results]}, indent=2, ensure_ascii=False, default=str)
+
+
+CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'"
+
+
+def make_html(kind, query, results, meta, leads, started):
+    E = html.escape
+
     def rows(items):
         if not items:
             return "<p class=none>None.</p>"
-        out = ["<table><tr><th>Site</th><th>Link</th><th>Why</th></tr>"]
+        out = ["<table><tr><th>Site</th><th>Score</th><th>Link</th><th>Why</th></tr>"]
         for r in items:
-            link = (f'<a href="{html.escape(r.url, quote=True)}" rel="noopener noreferrer">{html.escape(r.url)}</a>'
-                    if r.url and r.url.startswith("http") else "")
+            link = (f'<a href="{E(r.url, quote=True)}" rel="noopener noreferrer nofollow">{E(r.url)}</a>'
+                    if safe_url(r.url) else (E(r.url) if r.url else ""))
             ex = ""
             ids = r.extra.get("ids") if isinstance(r.extra.get("ids"), dict) else None
             if ids:
-                ex = "<br><small>" + html.escape(", ".join(f"{k}: {v}" for k, v in list(ids.items())[:6] if not str(v).startswith("http"))) + "</small>"
+                ex = "<br><small>" + E(", ".join(f"{k}: {v}" for k, v in list(ids.items())[:6])) + "</small>"
             other = {k: v for k, v in r.extra.items() if k != "ids" and v}
             if other:
-                ex += "<br><small>" + html.escape(json.dumps(other, ensure_ascii=False)) + "</small>"
-            out.append(f"<tr><td>{html.escape(r.site)}</td><td>{link}</td><td>{html.escape(r.reason)}{ex}</td></tr>")
+                ex += "<br><small>" + E(json.dumps(other, ensure_ascii=False)) + "</small>"
+            out.append(f"<tr><td>{E(str(r.site))}</td><td>{int(r.score)}</td><td>{link}</td><td>{E(str(r.reason))}{ex}</td></tr>")
         return "".join(out) + "</table>"
+
     g = {l: [r for r in results if r.label == l] for l in ("Confirmed", "Possible", "Flagged")}
-    metahtml = "".join(f"<li><b>{html.escape(str(k))}:</b> {html.escape(str(v))}</li>"
-                       for k, v in meta.items() if k != "phoneinfoga_raw")
-    raw = (f"<h2>PhoneInfoga raw output</h2><pre>{html.escape(meta.get('phoneinfoga_raw', ''))}</pre>"
-           if meta.get("phoneinfoga_raw") else "")
-    doc = f"""<!doctype html><html><head><meta charset=utf-8><title>OSINT report {html.escape(query)}</title>
+    for l in g:
+        g[l].sort(key=lambda r: -r.score)
+    metahtml = "".join(f"<li><b>{E(str(k))}:</b> {E(str(v))}</li>" for k, v in meta.items() if k != "phoneinfoga_raw")
+    raw = (f"<h2>PhoneInfoga raw output</h2><pre>{E(meta.get('phoneinfoga_raw', ''))}</pre>" if meta.get("phoneinfoga_raw") else "")
+    lh = ""
+    if leads:
+        li = []
+        for i, l in enumerate(leads, 1):
+            cmd = f"./lookup.sh '{l['value']}'" if l["type"] in ("username", "email") else ""
+            li.append(f"<tr><td>{i}</td><td>{E(l['type'])}</td><td>{E(l['value'])}</td>"
+                      f"<td>{E(', '.join(l['sources']))}</td><td>{('<code>'+E(cmd)+'</code>') if cmd else ''}</td></tr>")
+        lh = ("<h2>Leads (unverified pointers found in profile data)</h2>"
+              "<table><tr><th>#</th><th>Type</th><th>Value</th><th>Found on</th><th>Search it</th></tr>" + "".join(li) + "</table>")
+    doc = f"""<!doctype html><html><head><meta charset=utf-8>
+<meta http-equiv="Content-Security-Policy" content="{CSP}"><meta name=referrer content=no-referrer>
+<title>OSINT report {E(query)}</title>
 <style>body{{font:15px system-ui;margin:2em auto;max-width:1000px;padding:0 1em}}table{{border-collapse:collapse;width:100%}}
 td,th{{border-bottom:1px solid #ddd;padding:6px;text-align:left;vertical-align:top;word-break:break-word}}
-h2.c{{color:#0a7d2c}}h2.p{{color:#a86a00}}h2.f{{color:#b3261e}}.none{{color:#777}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}</style></head><body>
-<h1>OSINT report: {html.escape(query)}</h1>
-<p>Type: <b>{kind}</b> &middot; Started: {started:%Y-%m-%d %H:%M:%S} &middot; Confirmed {len(g['Confirmed'])} &middot; Possible {len(g['Possible'])} &middot; Flagged/skipped {len(g['Flagged'])}</p>
+h2.c{{color:#0a7d2c}}h2.p{{color:#a86a00}}h2.f{{color:#b3261e}}.none{{color:#777}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}code{{background:#f4f4f4;padding:2px 4px}}td:nth-child(2),th:nth-child(2){{white-space:nowrap}}</style></head><body>
+<h1>OSINT report: {E(query)}</h1>
+<p>Type: <b>{E(kind)}</b> &middot; Started: {started:%Y-%m-%d %H:%M:%S} &middot; Confirmed {len(g['Confirmed'])} &middot; Possible {len(g['Possible'])} &middot; Flagged/skipped {len(g['Flagged'])}</p>
 <ul>{metahtml}</ul>
 <h2 class=c>Confirmed ({len(g['Confirmed'])})</h2>{rows(g['Confirmed'])}
 <h2 class=p>Possible ({len(g['Possible'])})</h2>{rows(g['Possible'])}
+{lh}
 <h2 class=f>Flagged / skipped: errors, captchas, blocks, rejected ({len(g['Flagged'])})</h2>
 <p>These were NOT counted as matches.</p>{rows(g['Flagged'])}{raw}
-<p><small>Confirmed = re-checked with a second request and passed content checks. Possible = could not fully verify. Public data only; use responsibly and lawfully.</small></p>
+<p><small>Score 0-100 = weight of passed checks. Confirmed = re-checked with a second request and passed content checks. Possible = could not fully verify. Public data only; use responsibly and lawfully.</small></p>
 </body></html>"""
-    p = outdir / "report.html"
-    p.write_text(doc, encoding="utf-8")
-    return p
+    return doc
+
+
+def run_target(kind, norm, args, workdir):
+    started = datetime.now()
+    say(f"{C['b']}Input:{C['0']} {clean(norm)}  {C['b']}Detected type:{C['0']} {kind}\n")
+    fn = {"username": do_username, "email": do_email, "phone": do_phone}[kind]
+    results, meta = fn(norm, args, workdir)
+    return started, results, meta
+
+
+def view_html(doc, args):
+    """Show a report: write it to a private temp dir, open it, wait, shred it."""
+    if args.no_open or not os.environ.get("DISPLAY") or not shutil.which("xdg-open"):
+        return
+    d = Path(tempfile.mkdtemp(prefix="osint-view-"))
+    f = d / "report.html"
+    f.write_text(doc, encoding="utf-8")
+    os.chmod(f, 0o600)
+    subprocess.Popen(["xdg-open", str(f)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if sys.stdin.isatty():
+        input("Report opened. Press Enter to securely delete the temporary copy... ")
+    else:
+        time.sleep(5)
+    secure_delete(d)
+
+
+def export(dirpath, stem, doc, js, csvtext):
+    d = ensure_dir(Path(dirpath))
+    for name, text in ((f"{stem}.html", doc), (f"{stem}.json", js), (f"{stem}.csv", csvtext)):
+        p = d / name
+        p.write_text(text, encoding="utf-8")
+        os.chmod(p, 0o600)
+    say(f"Exported (plaintext, your responsibility): {d}/{stem}.html .json .csv")
+
+
+def process(raw, args, depth=0):
+    kind, norm = validate_target(raw, args.type, args.region)
+    use_store = not args.no_history
+    key = None
+    cached = None
+    if use_store:
+        ensure_dir(HISTORY)
+        opts = f"{args.top_sites}|{args.all_sites}|{args.sites}|{args.proxy is not None}"
+        key = cache_key(kind, norm, opts)
+        if not args.no_cache and not args.refresh:
+            cached = cache_get(key)
+    started = datetime.now()
+    if cached:
+        results = [Result.from_d(d) for d in cached["results"]]
+        meta = dict(cached["meta"])
+        age = int(time.time() - cached["ts"])
+        say(f"{C['b']}Cached result{C['0']} from {age // 60} min ago (24h cache, no site was contacted; use --refresh to re-run).")
+        for r in results:
+            if r.label != "Flagged":
+                show(r)
+        meta["served_from_cache_seconds_old"] = age
+    else:
+        workdir = Path(tempfile.mkdtemp(prefix="osint-work-"))  # 0700, shredded below
+        try:
+            started, results, meta = run_target(kind, norm, args, workdir)
+        finally:
+            workdir_files = {p.name: p.read_bytes() for p in workdir.rglob("*") if p.is_file() and p.stat().st_size < 5_000_000}
+            secure_delete(workdir)
+        if use_store and not args.no_cache:
+            cache_put(key, {"ts": time.time(), "kind": kind, "results": [r.d() for r in results], "meta": meta})
+    leads = collect_leads(results, norm)
+    doc = make_html(kind, norm, results, meta, leads, started)
+    js = make_json(kind, norm, results, meta, leads, started)
+    cs = make_csv(norm, kind, results)
+    n = {l: sum(r.label == l for r in results) for l in ("Confirmed", "Possible", "Flagged")}
+    say(f"\n{C['b']}Done.{C['0']} Confirmed: {n['Confirmed']}  Possible: {n['Possible']}  Flagged/skipped: {n['Flagged']}")
+    if leads:
+        say(f"\n{C['b']}Leads{C['0']} (unverified pointers from profile data; search one with: ./lookup.sh '<value>')")
+        for i, l in enumerate(leads, 1):
+            say(f"  {i}. {l['type']:<8} {clean(l['value'])}  {C['d']}({clean(', '.join(l['sources']), 80)}){C['0']}")
+    if use_store and not cached:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for name, content in (("report.html", doc.encode()), ("results.json", js.encode()), ("results.csv", cs.encode())):
+                ti = tarfile.TarInfo(name)
+                ti.size = len(content)
+                t.addfile(ti, io.BytesIO(content))
+        ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        f = HISTORY / f"{ts}_{kind}_{key[:8]}.tar.gpg"
+        f.write_bytes(encrypt(buf.getvalue(), get_passphrase(True)))
+        os.chmod(f, 0o600)
+        say(f"Saved encrypted: {f}  (view: ./lookup.sh --view {f.name})")
+    elif args.no_history:
+        say(f"{C['d']}--no-history: nothing was saved or cached. Raw working files were securely deleted.{C['0']}")
+    if args.export:
+        export(args.export, f"{kind}_{hashlib.sha256(norm.encode()).hexdigest()[:8]}", doc, js, cs)
+    view_html(doc, args)
+    # one-keystroke follow-up on a lead
+    if leads and sys.stdin.isatty() and not args.no_follow and depth < 3:
+        usable = [l for l in leads if l["type"] in ("username", "email")]
+        if usable:
+            c = input("\nSearch a lead now? Enter its number from the list above (or Enter to finish): ").strip()
+            if c.isdigit() and 1 <= int(c) <= len(leads) and leads[int(c) - 1]["type"] in ("username", "email"):
+                a2 = argparse.Namespace(**vars(args))
+                a2.type = None
+                process(leads[int(c) - 1]["value"], a2, depth + 1)
+    return results
+
+
+# ------------------------------------------------------------ health check
+def health_check(args):
+    """Test every site module against a known-existing and a known-fake account; disable wrong ones."""
+    ensure_dir(STATE)
+    import maigret
+    bundled = Path(maigret.__file__).parent / "resources" / "data.json"
+    dbf = STATE / "sites.json"
+    if not dbf.exists():
+        shutil.copy(bundled, dbf)
+    exe = shutil.which("maigret", path=str(Path(sys.executable).parent)) or "maigret"
+    say(f"{C['b']}Health check: username sites{C['0']} (Maigret's own known-existing and known-fake account for each site, top {args.top_sites})")
+    cmd = [exe, "--db", str(dbf), "--no-autoupdate", "--self-check", "--auto-disable", "--no-progressbar", "--no-color",
+           "--timeout", str(args.timeout), "-n", str(min(args.connections, 20))]
+    if args.proxy:
+        cmd += ["--proxy", args.proxy]
+    if not args.all_sites:
+        cmd += ["--top-sites", str(args.top_sites)]
+    cmd += sites_args(args)
+    p = subprocess.run(cmd, input="y\n", capture_output=True, text=True, errors="replace", timeout=3600)
+    off = sorted(set(re.findall(r"^Disabled site (.+?)\.\.\.$", p.stdout, re.M)))
+    say(f"  disabled {len(off)} username site(s) that gave wrong answers: {clean(', '.join(off), 400) or 'none'}")
+    # email modules: fake addresses must come back 'not registered'
+    import httpx
+    hc, mods = email_modules(argparse.Namespace(sites=None))
+    say(f"{C['b']}Health check: email modules{C['0']} ({len(mods)} modules, 2 random fake addresses each; a module that says 'registered' for a fake address is wrong)")
+    fakes = ["zq" + "".join(random.choices(string.ascii_lowercase + string.digits, k=14)) + "@example.com" for _ in range(2)]
+    bad, flaky = set(), set()
+
+    async def go():
+        sem = asyncio.Semaphore(args.workers)
+        kw = {"proxy": args.proxy} if args.proxy else {}
+        async with httpx.AsyncClient(timeout=args.timeout, headers={"User-Agent": UA}, trust_env=False, **kw) as cl:
+            async def one(m, fk):
+                async with sem:
+                    await asyncio.sleep(random.uniform(0, args.delay * 3))
+                    out = []
+                    try:
+                        await hc.launch_module(m, fk, cl, out)
+                    except Exception:
+                        flaky.add(m.__name__)
+                        return
+                    if not out:
+                        flaky.add(m.__name__)
+                    elif out[0].get("rateLimit"):
+                        flaky.add(m.__name__)
+                    elif out[0].get("exists"):
+                        bad.add(m.__name__)
+            await asyncio.gather(*[one(m, fk) for m in mods for fk in fakes])
+    asyncio.run(go())
+    f = STATE / "email_disabled.json"
+    old = set(json.loads(f.read_text()).get("disabled", [])) if f.exists() else set()
+    f.write_text(json.dumps({"disabled": sorted(old | bad), "unreliable_this_run": sorted(flaky - bad),
+                             "checked": datetime.now().isoformat(timespec="seconds"),
+                             "note": "disabled = said registered for a made-up address. No known-existing address is tested for email."}, indent=1))
+    say(f"  disabled {len(bad)} email module(s) (said 'registered' for a fake address): {clean(', '.join(sorted(bad)), 300) or 'none'}")
+    say(f"  {len(flaky - bad)} module(s) errored or were blocked in this run (not disabled; they are flagged at lookup time).")
+    say(f"State saved in {STATE} (sites.json, email_disabled.json). Delete that folder to undo.")
+
 
 # -------------------------------------------------------------------- main
-def main():
+def read_targets(path, limit):
+    lines = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                lines.append(line[:300])
+    if len(lines) > limit:
+        sys.exit(f"{path}: {len(lines)} targets, limit is {limit} (change with --max-targets).")
+    return lines
+
+
+def build_parser():
     ap = argparse.ArgumentParser(description="Free OSINT lookup (username / email / phone)")
-    ap.add_argument("input")
+    ap.add_argument("input", nargs="?")
     ap.add_argument("--type", choices=["username", "email", "phone"], help="override auto-detection")
+    ap.add_argument("--file", metavar="PATH", help="run several lookups, one target per line (# comments allowed)")
+    ap.add_argument("--max-targets", type=int, default=50)
+    ap.add_argument("--sites", help="limit the scan: categories (social,dev,gaming,video,music,...) OR site names, comma separated")
     ap.add_argument("--top-sites", type=int, default=500, help="Maigret: only the N most popular sites (default 500)")
     ap.add_argument("--all-sites", action="store_true", help="Maigret: check every site (slow, more blocks)")
     ap.add_argument("--timeout", type=int, default=10, help="per-request timeout in seconds (default 10)")
@@ -367,31 +939,72 @@ def main():
     ap.add_argument("--workers", type=int, default=6, help="parallel verification/probe workers (default 6)")
     ap.add_argument("--connections", type=int, default=30, help="Maigret parallel connections (default 30)")
     ap.add_argument("--region", help="default country for phone numbers without +, e.g. SA")
+    ap.add_argument("--proxy", metavar="URL", help="optional, off by default: socks5h://127.0.0.1:9050 (Tor) or another proxy")
+    ap.add_argument("--no-history", action="store_true", help="save nothing: no history, no cache, no passphrase needed")
+    ap.add_argument("--no-cache", action="store_true", help="do not read or write the 24h result cache")
+    ap.add_argument("--refresh", action="store_true", help="ignore a cached result and search again")
+    ap.add_argument("--purge", type=int, metavar="DAYS", help="securely delete history/cache older than DAYS days, then exit")
+    ap.add_argument("--view", metavar="FILE", help="decrypt a saved history archive (name in history/) and open its report")
+    ap.add_argument("--export", metavar="DIR", help="also write plaintext report .html, .json and .csv into DIR")
+    ap.add_argument("--health-check", action="store_true", help="test each site module against a known-existing and a known-fake account and disable wrong ones")
+    ap.add_argument("--no-follow", action="store_true", help="do not offer to search leads interactively")
     ap.add_argument("--no-open", action="store_true", help="do not try to open the report")
-    args = ap.parse_args()
+    return ap
 
-    q = args.input.strip()
-    kind = args.type or detect(q)
-    started = datetime.now()
-    slug = re.sub(r"[^A-Za-z0-9._@+-]", "_", q)[:60]
-    outdir = HISTORY / f"{started:%Y-%m-%d_%H-%M-%S}_{kind}_{slug}"
-    outdir.mkdir(parents=True, exist_ok=True)
-    say(f"{C['b']}Input:{C['0']} {q}  {C['b']}Detected type:{C['0']} {kind}\n")
-    fn = {"username": do_username, "email": do_email, "phone": do_phone}[kind]
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
     try:
-        results, meta = fn(q, args, outdir)
-    except KeyboardInterrupt:
-        say("\nInterrupted.")
-        sys.exit(130)
-    rep = make_html(kind, q, results, meta, started, outdir)
-    (outdir / "results.json").write_text(json.dumps(
-        {"input": q, "type": kind, "started": started.isoformat(), "meta": meta,
-         "results": [r.d() for r in results]}, indent=2, ensure_ascii=False, default=str))
-    n = {l: sum(r.label == l for r in results) for l in ("Confirmed", "Possible", "Flagged")}
-    say(f"\n{C['b']}Done.{C['0']} Confirmed: {n['Confirmed']}  Possible: {n['Possible']}  Flagged/skipped: {n['Flagged']}")
-    say(f"HTML report: {rep}\nSaved in:    {outdir}")
-    if not args.no_open and os.environ.get("DISPLAY") and shutil.which("xdg-open"):
-        subprocess.Popen(["xdg-open", str(rep)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        valid_proxy(args.proxy)
+    except ValueError as e:
+        sys.exit(str(e))
+    if not (1 <= args.timeout <= 120 and 0 <= args.delay <= 60 and 1 <= args.workers <= 50 and 1 <= args.connections <= 100 and 1 <= args.top_sites <= 20000):
+        sys.exit("Option out of range.")
+    if args.purge is not None:
+        if args.purge < 0:
+            sys.exit("--purge needs a number of days >= 0")
+        purge(args.purge)
+        return
+    if args.view:
+        name = Path(args.view).name
+        f = HISTORY / name
+        if not re.match(r"^[A-Za-z0-9_.\-]+\.tar\.gpg$", name) or not f.is_file():
+            sys.exit("--view needs the name of an archive inside history/ (see the 'Saved encrypted' line).")
+        data = decrypt(f.read_bytes(), get_passphrase())
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            doc = t.extractfile("report.html").read().decode()
+        args.no_open = False
+        if not os.environ.get("DISPLAY"):
+            sys.exit("No desktop to open the report. Use --export DIR with the original search, or view on a machine with a desktop.")
+        view_html(doc, args)
+        return
+    if args.health_check:
+        health_check(args)
+        return
+    targets = []
+    if args.file:
+        targets = read_targets(args.file, args.max_targets)
+    if args.input:
+        targets.insert(0, args.input)
+    if not targets:
+        ap.error("give a target, --file, --purge, --view or --health-check")
+    if not args.no_history:
+        get_passphrase(True)
+    allres = []
+    for i, t in enumerate(targets):
+        try:
+            allres += process(t, args)
+        except ValueError as e:
+            say(f"{C['r']}Skipped {clean(t, 60)!r}: {clean(e)}{C['0']}")
+        except KeyboardInterrupt:
+            say("\nInterrupted.")
+            sys.exit(130)
+        if i < len(targets) - 1:
+            time.sleep(max(args.delay * 2, 2))
+    if len(targets) > 1:
+        say(f"\n{C['b']}All {len(targets)} targets done.{C['0']}")
+
 
 if __name__ == "__main__":
     main()
