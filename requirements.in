@@ -3,3 +3,4 @@ holehe==1.61
 httpx==0.29.0
 phonenumbers==9.0.45
 socksio==1.0.0
+# Flask (used by --ui) and Werkzeug come in through maigret; they are pinned with hashes in requirements.txt.
