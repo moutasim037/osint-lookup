@@ -13,10 +13,10 @@ chmod +x install.sh lookup.sh
 ./install.sh
 ```
 
-`install.sh` creates a venv, installs **hash-pinned** packages (`pip install --require-hashes -r requirements.txt`),
+`install.sh` creates a venv, installs **hash-pinned** packages (`pip install --require-hashes --no-deps -r requirements.txt`, the list is fully pinned),
 and downloads PhoneInfoga v2.11.0 after checking its SHA256 against both the release's `phoneinfoga_checksums.txt`
 and the value pinned in the script. Any mismatch stops the install.
-To update dependencies: edit `requirements.in`, run `pip-compile --generate-hashes --allow-unsafe -o requirements.txt requirements.in`.
+To update dependencies: edit `requirements.in`, then run `uv pip compile --python-version 3.12 --generate-hashes --override overrides.txt requirements.in -o requirements.txt`.
 
 ## Use
 
@@ -114,8 +114,8 @@ Only one search runs at a time (rate limits stay on).
 **Auto-lock.** Temporary working and viewing folders are shredded on normal exit, on a crash, and on Ctrl+C, SIGTERM or SIGHUP; Maigret is stopped first and the
 passphrase is wiped from memory. SIGKILL or power loss cannot be caught: the next start removes leftover temp folders of dead runs.
 
-**CI.** `.github/workflows/ci.yml` runs the offline tests (Python 3.10 and 3.12) and `pip-audit` on every pull request. `.pip-audit-baseline` lists reviewed findings with no available fix
-(see the file); a new finding fails the job.
+**CI.** `.github/workflows/ci.yml` runs the offline tests (Python 3.12) and `pip-audit` on every pull request. The audit has no ignore list: any known vulnerability in the pinned packages fails the job.
+The dependency set targets Python 3.12 (pillow 13 needs 3.11 or newer). `overrides.txt` lets soupsieve 3.x replace the `<3.0` cap that maigret 0.6.7 declares, because every soupsieve 2.x has known CVEs.
 
 ## Limits, honestly
 

@@ -4,3 +4,5 @@ httpx==0.29.0
 phonenumbers==9.0.45
 socksio==1.0.0
 # Flask (used by --ui) and Werkzeug come in through maigret; they are pinned with hashes in requirements.txt.
+# maigret 0.6.7 declares soupsieve<3.0, but every soupsieve 2.x has known CVEs (fixed in 3.0.2+).
+# Compile with: uv pip compile --python-version 3.12 --generate-hashes --override overrides.txt requirements.in -o requirements.txt
